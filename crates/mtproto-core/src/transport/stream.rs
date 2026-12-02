@@ -356,7 +356,8 @@ mod tests {
     fn output_taken_per_packet_or_at_once_and_input_in_pieces_carry_the_same_frames() {
         for framing in [Framing::Abridged, Framing::Intermediate, Framing::PaddedIntermediate] {
             let config = TransportConfig { framing, dc_id: 2, secret: None, unix_time: 0 };
-            let payloads: Vec<Vec<u8>> = (0..6u8).map(|seed| encrypted_payload(seed + 1, 1 + seed as usize * 37)).collect();
+            let payloads: Vec<Vec<u8>> =
+                (0..6u8).map(|seed| encrypted_payload(seed + 1, 1 + seed as usize * 37)).collect();
             let mut wires = Vec::new();
             for per_packet in [false, true] {
                 let mut rng = XorShiftRandom::new(9);

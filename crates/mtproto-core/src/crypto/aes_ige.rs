@@ -227,7 +227,10 @@ mod tests {
     fn decryptor_rejects_unaligned_or_mismatched_buffers() {
         let mut decryptor = AesIgeDecryptor::new(&[0; 32], &[0; 32]);
         assert_eq!(decryptor.decrypt(&[0; 15], &mut [0; 15]), Err(CryptoError::UnalignedLength(15)));
-        assert_eq!(decryptor.decrypt(&[0; 16], &mut [0; 32]), Err(CryptoError::LengthMismatch { input: 16, output: 32 }));
+        assert_eq!(
+            decryptor.decrypt(&[0; 16], &mut [0; 32]),
+            Err(CryptoError::LengthMismatch { input: 16, output: 32 })
+        );
     }
 
     proptest! {
