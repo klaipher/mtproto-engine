@@ -1,3 +1,8 @@
+use mtproto_engine::WorkerStats;
+
+use crate::json::Value;
+use crate::usage::Usage;
+
 #[derive(Debug, Clone, Default)]
 pub struct Latency {
     pub p50: f64,
@@ -28,11 +33,59 @@ pub struct ClientReport {
     pub bytes: u64,
     pub throughput_mbps: f64,
     pub requests: Vec<(f64, Option<f64>)>,
+    /// Requests issued, when `requests` does not list them all (`--request-log 0`).
+    pub issued: Option<usize>,
     /// Files downloaded or uploaded in full, when the client counts them apart from its calls.
     pub transfers_done: Option<usize>,
     /// When the last of those files was done. Calls still in flight after it say nothing about how
     /// fast the files went.
     pub transfers_elapsed: Option<f64>,
+    /// The client process's kernel counters at the end of the run (Rust client only).
+    pub usage: Option<Usage>,
+    /// Each engine reactor thread's wake-ups and packets over the run, thread 0 (main sessions) first.
+    pub threads: Vec<WorkerStats>,
+    /// The `idle` workload's quiet stretch after its warm-up calls.
+    pub idle: Option<IdleWindow>,
+}
+
+/// What the process and each reactor thread did while no call was outstanding.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IdleWindow {
+    pub seconds: f64,
+    pub usage: Option<Usage>,
+    pub threads: Vec<WorkerStats>,
+}
+
+fn thread_value(stats: &WorkerStats) -> Value {
+    let number = |value: u64| Value::Number(value as f64);
+    Value::Object(vec![
+        ("polls".into(), number(stats.polls)),
+        ("timer_wakes".into(), number(stats.timer_wakes)),
+        ("waker_wakes".into(), number(stats.waker_wakes)),
+        ("immediate_polls".into(), number(stats.immediate_polls)),
+        ("io_events".into(), number(stats.io_events)),
+        ("packets_sent".into(), number(stats.packets_sent)),
+    ])
+}
+
+fn thread_from(value: &Value) -> Option<WorkerStats> {
+    let count = |key: &str| value.get(key).and_then(Value::as_f64).map(|v| v as u64);
+    Some(WorkerStats {
+        polls: count("polls")?,
+        timer_wakes: count("timer_wakes").unwrap_or(0),
+        waker_wakes: count("waker_wakes").unwrap_or(0),
+        immediate_polls: count("immediate_polls").unwrap_or(0),
+        io_events: count("io_events").unwrap_or(0),
+        packets_sent: count("packets_sent").unwrap_or(0),
+    })
+}
+
+fn threads_from(value: Option<&Value>) -> Vec<WorkerStats> {
+    value.and_then(Value::as_array).map(|items| items.iter().filter_map(thread_from).collect()).unwrap_or_default()
+}
+
+fn threads_value(threads: &[WorkerStats]) -> Value {
+    Value::Array(threads.iter().map(thread_value).collect())
 }
 
 fn number(value: f64) -> String {
@@ -53,8 +106,28 @@ impl ClientReport {
             .iter()
             .map(|(sent, done)| format!("[{},{}]", number(*sent), done.map(number).unwrap_or_else(|| "null".into())))
             .collect();
+        let mut extras = String::new();
+        if let Some(issued) = self.issued {
+            extras.push_str(&format!(",\"issued\":{issued}"));
+        }
+        if let Some(usage) = &self.usage {
+            extras.push_str(&format!(",\"usage\":{}", usage.to_value().to_json()));
+        }
+        if !self.threads.is_empty() {
+            extras.push_str(&format!(",\"threads\":{}", threads_value(&self.threads).to_json()));
+        }
+        if let Some(idle) = &self.idle {
+            let mut entries = vec![
+                ("seconds".to_string(), Value::Number(idle.seconds)),
+                ("threads".to_string(), threads_value(&idle.threads)),
+            ];
+            if let Some(usage) = &idle.usage {
+                entries.push(("usage".to_string(), usage.to_value()));
+            }
+            extras.push_str(&format!(",\"idle\":{}", Value::Object(entries).to_json()));
+        }
         format!(
-            "{{\"engine\":\"{}\",\"workload\":\"{}\",\"completed\":{},\"failed\":{},\"elapsed\":{},\"latency_ms\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\"bytes\":{},\"throughput_mbps\":{},\"requests\":[{}]}}",
+            "{{\"engine\":\"{}\",\"workload\":\"{}\",\"completed\":{},\"failed\":{},\"elapsed\":{},\"latency_ms\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\"bytes\":{},\"throughput_mbps\":{}{},\"requests\":[{}]}}",
             self.engine,
             self.workload,
             self.completed,
@@ -66,6 +139,7 @@ impl ClientReport {
             number(self.latency.max),
             self.bytes,
             number(self.throughput_mbps),
+            extras,
             requests.join(",")
         )
     }
@@ -103,6 +177,16 @@ impl ClientReport {
             requests,
             transfers_done: value.get("transfers_done").and_then(|v| v.as_f64()).map(|v| v as usize),
             transfers_elapsed: value.get("transfers_elapsed").and_then(|v| v.as_f64()),
+            issued: value.get("issued").and_then(|v| v.as_f64()).map(|v| v as usize),
+            usage: value.get("usage").and_then(Usage::from_value),
+            threads: threads_from(value.get("threads")),
+            idle: value.get("idle").and_then(|idle| {
+                Some(IdleWindow {
+                    seconds: idle.get("seconds")?.as_f64()?,
+                    usage: idle.get("usage").and_then(Usage::from_value),
+                    threads: threads_from(idle.get("threads")),
+                })
+            }),
         })
     }
 }
@@ -126,5 +210,27 @@ mod tests {
     #[test]
     fn a_run_where_something_failed_is_rated_over_its_whole_length() {
         assert_eq!(report(1).transfer_rate(), 4000.0);
+    }
+
+    #[test]
+    fn usage_threads_and_the_idle_window_survive_the_round_trip() {
+        let usage =
+            Usage { cpu: 0.5, instructions: 1_000_000, energy_nj: 42, interrupt_wakeups: 7, ..Usage::default() };
+        let thread = WorkerStats { polls: 10, timer_wakes: 3, packets_sent: 2, ..WorkerStats::default() };
+        let original = ClientReport {
+            engine: "rust".into(),
+            workload: "idle".into(),
+            completed: 5,
+            usage: Some(usage),
+            threads: vec![thread, WorkerStats::default()],
+            idle: Some(IdleWindow { seconds: 300.0, usage: Some(usage), threads: vec![thread] }),
+            requests: vec![(0.0, Some(0.001))],
+            ..ClientReport::default()
+        };
+        let parsed = ClientReport::from_json(&original.to_json()).expect("report");
+        assert_eq!(parsed.usage, original.usage);
+        assert_eq!(parsed.threads, original.threads);
+        assert_eq!(parsed.idle, original.idle);
+        assert_eq!(parsed.requests, original.requests);
     }
 }

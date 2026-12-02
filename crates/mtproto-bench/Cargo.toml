@@ -11,10 +11,11 @@ name = "mtproto-bench"
 path = "src/main.rs"
 
 [dependencies]
-mtproto-engine = { path = "../mtproto-engine" }
+mtproto-engine = { path = "../mtproto-engine", features = ["bench-stats"] }
 mtproto-testserver = { path = "../mtproto-testserver" }
 mtproto-netsim = { path = "../mtproto-netsim" }
 libc = "=0.2.189"
+flate2.workspace = true
 
 [lints]
 workspace = true

@@ -55,6 +55,9 @@ pub struct RunResult {
     pub recovery: Option<f64>,
     pub longest_gap: f64,
     pub error: Option<String>,
+    /// Packets the fake server took from the client, and the pings among their messages.
+    pub client_packets: Option<usize>,
+    pub server_pings: Option<usize>,
 }
 
 fn base(workload: &str) -> ClientArgs {
@@ -178,7 +181,127 @@ pub fn auto_suite() -> Vec<Scenario> {
     scenarios
 }
 
+/// Engine reactor threads on an iPhone: the engine's default is half the cores, 2 to 4, and every
+/// iOS 26 device (A13 and newer) has six.
+const IPHONE_WORKER_THREADS: usize = 3;
+
+/// Nanogram's CPU baseline (`bench/nanogram-perf.sh`): the standard workloads on a perfect link,
+/// sized so CPU time dominates noise, with the iPhone's thread count. Run the rounds one at a time.
+pub fn nanogram_suite() -> Vec<Scenario> {
+    let iphone = |args: ClientArgs| ClientArgs { worker_threads: IPHONE_WORKER_THREADS, deadline: 600.0, ..args };
+    vec![
+        scenario("nanogram/latency", iphone(ClientArgs { requests: 2000, ..base("latency") }), "perfect"),
+        scenario(
+            "nanogram/small-100k",
+            iphone(ClientArgs { requests: 100_000, concurrency: 128, ..base("small") }),
+            "perfect",
+        ),
+        scenario(
+            "nanogram/small-1m",
+            iphone(ClientArgs { requests: 1_000_000, concurrency: 128, request_log: false, ..base("small") }),
+            "perfect",
+        ),
+        scenario(
+            "nanogram/media-512k",
+            iphone(ClientArgs {
+                total_bytes: 1024 * 1024 * 1024,
+                part_size: 512 * 1024,
+                sessions: 4,
+                session_concurrency: 3,
+                ..base("media")
+            }),
+            "perfect",
+        ),
+        scenario(
+            "nanogram/media-128k",
+            iphone(ClientArgs {
+                total_bytes: 256 * 1024 * 1024,
+                part_size: 128 * 1024,
+                sessions: 4,
+                session_concurrency: 3,
+                ..base("media")
+            }),
+            "perfect",
+        ),
+        scenario(
+            "nanogram/mixed",
+            iphone(ClientArgs {
+                total_bytes: 512 * 1024 * 1024,
+                part_size: 512 * 1024,
+                sessions: 4,
+                session_concurrency: 3,
+                rate: 50.0,
+                ..base("mixed")
+            }),
+            "perfect",
+        ),
+    ]
+}
+
+/// Nanogram's idle-energy baseline: sessions that only run their own timers for minutes. CPU is
+/// negligible, so rounds may run side by side (`--jobs`). Workers are set up as the iOS app sets
+/// them up (not kept connected, idle disconnect after 60 s) unless the name says `connected`.
+pub fn nanogram_idle_suite() -> Vec<Scenario> {
+    let idle = |online: bool, disconnect: f64| ClientArgs {
+        worker_threads: IPHONE_WORKER_THREADS,
+        sessions: 4,
+        part_size: 128 * 1024,
+        duration: 300.0,
+        deadline: 420.0,
+        online,
+        worker_idle_disconnect: disconnect,
+        ..base("idle")
+    };
+    let steady = |online: bool| ClientArgs {
+        worker_threads: IPHONE_WORKER_THREADS,
+        rate: 0.2,
+        duration: 180.0,
+        deadline: 300.0,
+        online,
+        ..base("steady")
+    };
+    vec![
+        scenario("nanogram-idle/idle-online", idle(true, 60.0), "perfect"),
+        scenario("nanogram-idle/idle-offline", idle(false, 60.0), "perfect"),
+        scenario("nanogram-idle/idle-online-connected", idle(true, 0.0), "perfect"),
+        scenario("nanogram-idle/steady-online", steady(true), "perfect"),
+        scenario("nanogram-idle/steady-offline", steady(false), "perfect"),
+    ]
+}
+
+/// Long CPU-bound runs to sample with a profiler (`bench/nanogram-perf.sh --parts profile`).
+pub fn nanogram_profile_suite() -> Vec<Scenario> {
+    let iphone = |args: ClientArgs| ClientArgs { worker_threads: IPHONE_WORKER_THREADS, deadline: 900.0, ..args };
+    vec![
+        scenario(
+            "nanogram-profile/small",
+            iphone(ClientArgs { requests: 1_000_000, concurrency: 128, request_log: false, ..base("small") }),
+            "perfect",
+        ),
+        scenario(
+            "nanogram-profile/media",
+            iphone(ClientArgs {
+                total_bytes: 8 * 1024 * 1024 * 1024,
+                part_size: 512 * 1024,
+                sessions: 4,
+                session_concurrency: 3,
+                ..base("media")
+            }),
+            "perfect",
+        ),
+    ]
+}
+
 pub fn suite(name: &str, include_real: bool) -> Vec<Scenario> {
+    if name == "nanogram" {
+        return nanogram_suite();
+    }
+    if name == "nanogram-profile" {
+        return nanogram_profile_suite();
+    }
+    if name == "nanogram-idle" {
+        return nanogram_idle_suite();
+    }
     if name == "weak" {
         return weak_suite();
     }
@@ -383,6 +506,8 @@ pub fn run(scenario: &Scenario, engine: &EngineBinary, seed: u64) -> RunResult {
                 recovery: None,
                 longest_gap: 0.0,
                 error: Some(error.to_string()),
+                client_packets: None,
+                server_pings: None,
             };
         }
     };
@@ -403,7 +528,9 @@ pub fn run(scenario: &Scenario, engine: &EngineBinary, seed: u64) -> RunResult {
     let output = reader.join().unwrap_or_default();
     let report = output.lines().rev().find(|line| line.starts_with('{')).and_then(ClientReport::from_json);
     let server_executions = server.as_ref().map(|server| server.with_stats(|stats| stats.executions.values().sum()));
-    let issued = report.as_ref().map(|report| report.requests.len()).unwrap_or(0);
+    let client_packets = server.as_ref().map(|server| server.with_stats(|stats| stats.client_packets));
+    let server_pings = server.as_ref().map(|server| server.with_stats(|stats| stats.pings));
+    let issued = report.as_ref().map(|report| report.issued.unwrap_or(report.requests.len())).unwrap_or(0);
     let (recovery, longest_gap) =
         report.as_ref().map(|report| recovery_metrics(report, scenario.outage)).unwrap_or((None, 0.0));
     RunResult {
@@ -418,6 +545,8 @@ pub fn run(scenario: &Scenario, engine: &EngineBinary, seed: u64) -> RunResult {
         connections: sim.stats().connections,
         recovery,
         longest_gap,
+        client_packets,
+        server_pings,
     }
 }
 
@@ -438,12 +567,12 @@ fn format_option(value: Option<f64>, precision: usize) -> String {
 
 pub fn markdown(results: &[RunResult]) -> String {
     let mut out = String::new();
-    out.push_str("| Scenario | Engine | Done/Issued | Failed | p50 ms | p99 ms | max ms | MB/s | CPU s | Peak RSS MB | Server exec | Dup | Conns | Longest gap s | Recovery s |\n");
-    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("| Scenario | Engine | Done/Issued | Failed | p50 ms | p99 ms | max ms | MB/s | CPU s | Peak RSS MB | Server exec | Dup | Conns | Longest gap s | Recovery s | Instr M | Wake-ups | Energy mJ | Packets |\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for result in results {
         let Some(report) = &result.report else {
             out.push_str(&format!(
-                "| {} | {} | error: {} |  |  |  |  |  |  |  |  |  |  |  |  |\n",
+                "| {} | {} | error: {} |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |\n",
                 result.scenario,
                 result.engine,
                 result.error.clone().unwrap_or_default()
@@ -455,7 +584,7 @@ pub fn markdown(results: &[RunResult]) -> String {
             .map(|executions| executions.saturating_sub(result.issued).to_string())
             .unwrap_or_else(|| "-".into());
         out.push_str(&format!(
-            "| {} | {} | {}/{} | {} | {:.2} | {:.2} | {:.1} | {:.1} | {:.2} | {:.1} | {} | {} | {} | {:.2} | {} |\n",
+            "| {} | {} | {}/{} | {} | {:.2} | {:.2} | {:.1} | {:.1} | {:.2} | {:.1} | {} | {} | {} | {:.2} | {} | {} | {} | {} | {} |\n",
             result.scenario,
             result.engine,
             report.completed,
@@ -472,7 +601,121 @@ pub fn markdown(results: &[RunResult]) -> String {
             result.connections,
             result.longest_gap,
             format_option(result.recovery, 2),
+            report.usage.map(|usage| format!("{:.1}", usage.instructions as f64 / 1e6)).unwrap_or_else(|| "-".into()),
+            report.usage.map(|usage| usage.wakeups().to_string()).unwrap_or_else(|| "-".into()),
+            report.usage.map(|usage| format!("{:.1}", usage.energy_nj as f64 / 1e6)).unwrap_or_else(|| "-".into()),
+            result.client_packets.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
         ));
+    }
+    out
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len().is_multiple_of(2) { (values[middle - 1] + values[middle]) / 2.0 } else { values[middle] }
+}
+
+fn best(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NAN, f64::min)
+}
+
+fn cell(values: &[f64], precision: usize) -> String {
+    if values.is_empty() || values.iter().all(|value| value.is_nan()) {
+        return "-".into();
+    }
+    format!("{:.precision$} ({:.precision$})", median(values.to_vec()), best(values))
+}
+
+/// The rows of each scenario and engine, in the order they first appear.
+fn groups(results: &[RunResult]) -> Vec<(String, String, Vec<&RunResult>)> {
+    let mut groups: Vec<(String, String, Vec<&RunResult>)> = Vec::new();
+    for result in results {
+        match groups.iter_mut().find(|(scenario, engine, _)| *scenario == result.scenario && *engine == result.engine) {
+            Some((_, _, rows)) => rows.push(result),
+            None => groups.push((result.scenario.clone(), result.engine.clone(), vec![result])),
+        }
+    }
+    groups
+}
+
+/// Median (best) of every round of each scenario and engine: the numbers A/B comparisons quote.
+/// CPU seconds come from wait4 on the client process; instructions, cycles, wake-ups and energy from
+/// the kernel's per-process counters (`proc_pid_rusage`), which a loaded host disturbs far less.
+pub fn summary(results: &[RunResult]) -> String {
+    let mut out = String::new();
+    out.push_str("Median (best) over the rounds of each scenario and engine.\n\n");
+    out.push_str("| Scenario | Engine | Runs | Failed | CPU s | P-core CPU % | Instr M | Cycles M | Energy mJ | Wake-ups | Peak RSS MB | p50 ms | p99 ms | MB/s | Packets | Pings |\n");
+    out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    for (scenario, engine, rows) in groups(results) {
+        let reports: Vec<_> = rows.iter().filter_map(|row| row.report.as_ref()).collect();
+        let pick =
+            |f: &dyn Fn(&RunResult) -> Option<f64>| -> Vec<f64> { rows.iter().filter_map(|row| f(row)).collect() };
+        let usage = |f: &dyn Fn(&crate::usage::Usage) -> f64| -> Vec<f64> {
+            reports.iter().filter_map(|report| report.usage.as_ref().map(f)).collect()
+        };
+        let failed: usize = reports.iter().map(|report| report.failed).sum();
+        out.push_str(&format!(
+            "| {scenario} | {engine} | {}/{} | {failed} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            reports.len(),
+            rows.len(),
+            cell(&pick(&|row| row.report.as_ref().map(|_| row.cpu_seconds)), 3),
+            cell(&usage(&|usage| if usage.cpu > 0.0 { usage.p_cpu / usage.cpu * 100.0 } else { f64::NAN }), 0),
+            cell(&usage(&|usage| usage.instructions as f64 / 1e6), 1),
+            cell(&usage(&|usage| usage.cycles as f64 / 1e6), 1),
+            cell(&usage(&|usage| usage.energy_nj as f64 / 1e6), 1),
+            cell(&usage(&|usage| usage.wakeups() as f64), 0),
+            cell(&pick(&|row| row.report.as_ref().map(|_| row.max_rss_mb)), 1),
+            cell(&reports.iter().map(|report| report.latency.p50).collect::<Vec<_>>(), 3),
+            cell(&reports.iter().map(|report| report.latency.p99).collect::<Vec<_>>(), 3),
+            cell(&reports.iter().map(|report| report.throughput_mbps).collect::<Vec<_>>(), 0),
+            cell(&pick(&|row| row.client_packets.map(|v| v as f64)), 0),
+            cell(&pick(&|row| row.server_pings.map(|v| v as f64)), 0),
+        ));
+    }
+    let idle: Vec<_> = groups(results)
+        .into_iter()
+        .filter(|(_, _, rows)| rows.iter().any(|row| row.report.as_ref().is_some_and(|report| report.idle.is_some())))
+        .collect();
+    if !idle.is_empty() {
+        out.push_str("\nIdle window (after the warm-up calls), per minute: median (best). Threads: t0 runs the main session, t1.. the worker sessions. Polls = poll() returns; timer = returns with no event (a session deadline fired).\n\n");
+        out.push_str("| Scenario | Engine | Runs | Window s | Process wake-ups/min | Energy mJ/min | Instr M/min | CPU ms/min | Polls/min per thread | Timer wakes/min per thread | Packets/min per thread |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
+        for (scenario, engine, rows) in idle {
+            let windows: Vec<_> =
+                rows.iter().filter_map(|row| row.report.as_ref().and_then(|report| report.idle.as_ref())).collect();
+            let per_minute = |f: &dyn Fn(&crate::report::IdleWindow) -> Option<f64>| -> Vec<f64> {
+                windows
+                    .iter()
+                    .filter_map(|window| f(window).map(|value| value * 60.0 / window.seconds.max(1e-9)))
+                    .collect()
+            };
+            let threads = windows.iter().map(|window| window.threads.len()).max().unwrap_or(0);
+            let per_thread = |f: &dyn Fn(&mtproto_engine::WorkerStats) -> u64| -> String {
+                (0..threads)
+                    .map(|index| {
+                        let values = per_minute(&|window| window.threads.get(index).map(|thread| f(thread) as f64));
+                        format!("t{index} {}", cell(&values, 1))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push_str(&format!(
+                "| {scenario} | {engine} | {} | {:.0} | {} | {} | {} | {} | {} | {} | {} |\n",
+                windows.len(),
+                median(windows.iter().map(|window| window.seconds).collect()),
+                cell(&per_minute(&|window| window.usage.map(|usage| usage.wakeups() as f64)), 1),
+                cell(&per_minute(&|window| window.usage.map(|usage| usage.energy_nj as f64 / 1e6)), 2),
+                cell(&per_minute(&|window| window.usage.map(|usage| usage.instructions as f64 / 1e6)), 2),
+                cell(&per_minute(&|window| window.usage.map(|usage| usage.cpu * 1e3)), 2),
+                per_thread(&|thread| thread.polls),
+                per_thread(&|thread| thread.timer_wakes),
+                per_thread(&|thread| thread.packets_sent),
+            ));
+        }
     }
     out
 }
@@ -482,7 +725,7 @@ pub fn json(results: &[RunResult]) -> String {
         .iter()
         .map(|result| {
             format!(
-                "{{\"scenario\":\"{}\",\"engine\":\"{}\",\"issued\":{},\"cpu_seconds\":{:.4},\"max_rss_mb\":{:.2},\"server_executions\":{},\"connections\":{},\"longest_gap\":{:.4},\"recovery\":{},\"report\":{}}}",
+                "{{\"scenario\":\"{}\",\"engine\":\"{}\",\"issued\":{},\"cpu_seconds\":{:.4},\"max_rss_mb\":{:.2},\"server_executions\":{},\"connections\":{},\"longest_gap\":{:.4},\"recovery\":{},\"client_packets\":{},\"server_pings\":{},\"report\":{}}}",
                 result.scenario,
                 result.engine,
                 result.issued,
@@ -492,6 +735,8 @@ pub fn json(results: &[RunResult]) -> String {
                 result.connections,
                 result.longest_gap,
                 result.recovery.map(|v| format!("{v:.4}")).unwrap_or_else(|| "null".into()),
+                result.client_packets.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                result.server_pings.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
                 result.report.as_ref().map(|r| r.to_json()).unwrap_or_else(|| "null".into())
             )
         })

@@ -166,6 +166,23 @@ of a scenario use the same link seed for every engine.
 - An engine whose client cannot run a scenario is skipped with a note: the MtProtoKit client has no
   upload workloads and no `--online`.
 
+### Nanogram baseline
+
+```sh
+bench/nanogram-perf.sh [--rounds 5] [--parts cpu,idle,gzip,profile] [--candidate OTHER_CHECKOUT | --aa]
+```
+
+Builds the bench with the iOS App Store build's code generation (rustc 1.99.1, fat LTO, opt-level 3,
+codegen-units 1, panic abort, `-Ctarget-cpu=apple-a12`, `--cfg aes_armv8`) for this checkout and,
+with `--candidate`, another one, then runs `run --suite nanogram` (latency, 100k and 1M small calls,
+media in 512 KB and 128 KB parts, mixed), `run --suite nanogram-idle` (main session online or
+offline plus four idle worker sessions for 300 s, steady calls every 5 s), `gzip` (gzip_packed
+decode of synthesized TL) and a `sample` profile, alternating the builds round by round. Cells are
+median (best). Besides CPU seconds the client reports its kernel counters (instructions, cycles,
+P-core share, wake-ups, energy) and, through the engine's `bench-stats` feature (off in app
+builds), each reactor thread's poll() wake-ups and packets. `--aa` runs a copy of the same build as
+the candidate: the noise floor on this host.
+
 ### Through TelegramCore
 
 ```sh

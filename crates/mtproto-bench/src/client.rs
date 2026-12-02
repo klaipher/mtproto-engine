@@ -15,12 +15,15 @@ use mtproto_engine::{
 use mtproto_testserver::{TAG_SIZED, TAG_UPLOAD, call, parse_result, sized_call};
 
 use crate::args::{ClientArgs, unhex};
-use crate::report::{ClientReport, Latency};
+use crate::report::{ClientReport, IdleWindow, Latency};
+use crate::usage::Usage;
 
 pub const PRODUCTION_KEY: &str = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA6LszBcC1LGzyr992NzE0ieY+BSaOW622Aa9Bd4ZHLl+TuFQ4lo4g\n5nKaMBwK/BIb9xUfg0Q29/2mgIR6Zr9krM7HjuIcCzFvDtr+L0GQjae9H0pRB2OO\n62cECs5HKhT5DZ98K33vmWiLowc621dQuwKWSQKjWf50XYFw42h21P2KXUGyp2y/\n+aEyZ+uVgLLQbRA1dEjSDZ2iGRy12Mk5gpYc397aYp438fsJoHIgJ2lgMv5h7WY9\nt6N/byY9Nw9p21Og3AoXSL2q/2IJ1WRUhebgAdGVMlV1fkuOQoEzR7EdpqtQD9Cs\n5+bfo3Nhmcyvk5ftB0WkJ9z6bNZ7yxrP8wIDAQAB\n-----END RSA PUBLIC KEY-----";
 
 struct Forwarder {
     sender: Mutex<Sender<(SessionHandle, EngineEvent)>>,
+    /// `MTPROTO_BENCH_LOG`, read once: a getenv per log line would show up in the engine's profile.
+    log: bool,
 }
 
 impl EngineCallbacks for Forwarder {
@@ -31,7 +34,7 @@ impl EngineCallbacks for Forwarder {
     }
 
     fn on_log(&self, _level: mtproto_engine::LogLevel, message: &str) {
-        if std::env::var_os("MTPROTO_BENCH_LOG").is_some() {
+        if self.log {
             eprintln!("{message}");
         }
     }
@@ -162,9 +165,13 @@ impl Driver {
             latency: Latency::from_samples(samples),
             bytes: self.bytes,
             throughput_mbps: if elapsed > 0.0 { self.bytes as f64 / 1e6 / elapsed } else { 0.0 },
-            requests: self.records.clone(),
+            requests: if args.request_log { self.records.clone() } else { Vec::new() },
+            issued: (!args.request_log).then_some(self.records.len()),
             transfers_done: None,
             transfers_elapsed: None,
+            usage: None,
+            threads: Vec::new(),
+            idle: None,
         }
     }
 }
@@ -216,6 +223,10 @@ fn setup(args: &ClientArgs, role: SessionRole) -> SessionSetup {
     setup.environment = Some(environment());
     setup.keep_connected = true;
     setup.idle_disconnect_after = None;
+    if role != SessionRole::Main && args.worker_idle_disconnect > 0.0 {
+        setup.keep_connected = false;
+        setup.idle_disconnect_after = Some(args.worker_idle_disconnect);
+    }
     setup.online = args.online && role == SessionRole::Main;
     if args.mode == "real" && args.pfs {
         setup.pfs = Some(mtproto_engine::PfsSetup {
@@ -242,8 +253,16 @@ fn setup(args: &ClientArgs, role: SessionRole) -> SessionSetup {
 
 pub fn run(args: ClientArgs) -> ClientReport {
     let (sender, receiver) = channel();
-    let engine =
-        Engine::new(EngineConfig::default(), Arc::new(Forwarder { sender: Mutex::new(sender) })).expect("engine");
+    let mut config = EngineConfig::default();
+    if args.worker_threads > 0 {
+        config.worker_threads = args.worker_threads;
+    }
+    let engine = Engine::new(
+        config,
+        Arc::new(Forwarder { sender: Mutex::new(sender), log: std::env::var_os("MTPROTO_BENCH_LOG").is_some() }),
+    )
+    .expect("engine");
+    let mut idle = None;
     let mut driver = Driver {
         engine: engine.clone(),
         events: receiver,
@@ -256,6 +275,10 @@ pub fn run(args: ClientArgs) -> ClientReport {
         failed: 0,
         bytes: 0,
     };
+    // Time for a profiler to attach before the workload starts (`bench/nanogram-perf.sh --parts profile`).
+    if let Some(delay) = std::env::var("MTPROTO_BENCH_START_DELAY").ok().and_then(|value| value.parse::<f64>().ok()) {
+        std::thread::sleep(Duration::from_secs_f64(delay));
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(args.deadline);
     let main = engine.create_session(setup(&args, SessionRole::Main));
     let small_flags = RequestFlags::default();
@@ -340,14 +363,58 @@ pub fn run(args: ClientArgs) -> ClientReport {
                 if now >= args.duration && driver.outstanding(main) == 0 {
                     break;
                 }
+                // Sleep until the next call is due (or an event), not in 100 ms steps: at the idle-ish
+                // rates of the nanogram-idle suite those steps would be most of the process's wake-ups.
                 let wait = if now < args.duration { (next - driver.elapsed()).max(0.0) } else { 0.1 };
-                driver.pump(Duration::from_secs_f64(wait.clamp(0.0005, 0.1)));
+                let left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+                driver.pump(Duration::from_secs_f64(wait.clamp(0.0005, interval.max(0.1)).min(left.max(0.0005))));
             }
+        }
+        "idle" => {
+            // The app after a download: the main session and the worker sessions each answered a call,
+            // then nothing is asked for `--duration` seconds. Only the engine's own timers (pings,
+            // salts, acks, idle disconnects) run; the driver sleeps until an event or the end.
+            let workers: Vec<SessionHandle> = (0..args.sessions)
+                .map(|_| engine.create_session(setup(&args, SessionRole::Worker { requires_auth_token: false })))
+                .collect();
+            driver.issue(main, Kind::Small { tag: tag(0) }, false, small_flags);
+            for worker in &workers {
+                driver.issue(*worker, Kind::Sized { size: args.part_size }, false, media_flags);
+            }
+            while !driver.pending.is_empty() && Instant::now() < deadline {
+                driver.pump(Duration::from_millis(100));
+            }
+            // Let the answers' acknowledgements go out before the quiet stretch starts.
+            let settle = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < settle {
+                driver.pump(settle - Instant::now());
+            }
+            let usage_before = Usage::current();
+            let threads_before = engine.worker_stats();
+            let started = Instant::now();
+            let until = started + Duration::from_secs_f64(args.duration);
+            while Instant::now() < until {
+                driver.pump(until - Instant::now());
+            }
+            let usage_after = Usage::current();
+            idle = Some(IdleWindow {
+                seconds: started.elapsed().as_secs_f64(),
+                usage: usage_after.zip(usage_before).map(|(after, before)| after.since(&before)),
+                threads: engine
+                    .worker_stats()
+                    .iter()
+                    .zip(&threads_before)
+                    .map(|(after, before)| after.since(before))
+                    .collect(),
+            });
         }
         other => panic!("unknown workload {other}"),
     }
     let elapsed = driver.elapsed();
-    let report = driver.report(&args, elapsed);
+    let mut report = driver.report(&args, elapsed);
+    report.threads = engine.worker_stats();
     engine.shutdown();
+    report.usage = Usage::current();
+    report.idle = idle;
     report
 }
