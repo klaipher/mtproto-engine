@@ -346,9 +346,13 @@ pub struct RpcClient {
     environment: Option<ApiEnvironment>,
     stored_init_hash: Option<String>,
     init_generation: u64,
+    /// Every open request. Its `seq` (from `next_seq`) is the order the host submitted it in; the
+    /// order is rebuilt from it when the client is taken apart (`into_pending`, `into_requests`)
+    /// instead of kept in a second map on every call.
     requests: IdMap<RequestId, RequestState>,
-    order: BTreeMap<u64, RequestId>,
     parked: BTreeMap<u64, RequestId>,
+    /// `dispatch_ready`'s snapshot of `parked`; kept for its capacity.
+    dispatch_scratch: Vec<RequestId>,
     next_seq: u64,
     timeout_timer_in_session: usize,
     events: VecDeque<RpcEvent>,
@@ -373,8 +377,8 @@ impl RpcClient {
             stored_init_hash,
             init_generation: 0,
             requests: IdMap::default(),
-            order: BTreeMap::new(),
             parked: BTreeMap::new(),
+            dispatch_scratch: Vec::new(),
             next_seq: 0,
             timeout_timer_in_session: 0,
             events: VecDeque::new(),
@@ -504,7 +508,6 @@ impl RpcClient {
             self.session.mark_lead(id.into());
         }
         self.requests.insert(id, RequestState::new(request, seq, now));
-        self.order.insert(seq, id);
         self.parked.insert(seq, id);
         self.dispatch_ready(now);
     }
@@ -538,7 +541,6 @@ impl RpcClient {
         if state.request.flags.lead {
             self.session.mark_lead(id.into());
         }
-        self.order.insert(state.seq, id);
         self.parked.insert(state.seq, id);
         self.requests.insert(id, state);
         self.dispatch_ready(now);
@@ -701,14 +703,16 @@ impl RpcClient {
         if self.parked.is_empty() {
             return;
         }
-        let candidates: Vec<RequestId> = self.parked.values().copied().collect();
+        let mut candidates = std::mem::take(&mut self.dispatch_scratch);
+        candidates.clear();
+        candidates.extend(self.parked.values().copied());
         let initialize = self.needs_initialization();
         let anonymous = if initialize && self.role == SessionRole::Cdn {
             self.environment.as_ref().map(ApiEnvironment::anonymous)
         } else {
             None
         };
-        for id in candidates {
+        for &id in &candidates {
             let ready = self.requests.get(&id).is_some_and(|state| self.is_ready(state, now));
             if !ready {
                 continue;
@@ -761,6 +765,10 @@ impl RpcClient {
             let options = QueryOptions { quick_ack: state.request.flags.quick_ack, invoke_after };
             self.session.send(id.into(), body, options, now);
         }
+        candidates.clear();
+        if candidates.capacity() <= 1024 {
+            self.dispatch_scratch = candidates;
+        }
     }
 
     fn leave_session(&mut self, id: RequestId) {
@@ -778,7 +786,6 @@ impl RpcClient {
     fn remove_request(&mut self, id: RequestId) -> Option<RequestState> {
         let mut state = self.requests.remove(&id)?;
         state.sends += self.session.take_sends(id.into());
-        self.order.remove(&state.seq);
         self.parked.remove(&state.seq);
         if state.in_session && state.request.flags.timeout_timer {
             self.timeout_timer_in_session -= 1;
@@ -788,12 +795,14 @@ impl RpcClient {
 
     #[cfg(debug_assertions)]
     fn debug_check_bookkeeping(&self) {
-        assert_eq!(self.order.len(), self.requests.len(), "every request is ordered");
+        let seqs: std::collections::BTreeSet<u64> = self.requests.values().map(|state| state.seq).collect();
+        assert_eq!(seqs.len(), self.requests.len(), "every request has its own submission order");
+        assert!(seqs.last().is_none_or(|last| *last < self.next_seq), "orders come from next_seq");
         let mut parked = 0;
         let mut timeout_timer = 0;
-        for (seq, id) in &self.order {
-            let state = self.requests.get(id).expect("ordered request exists");
-            assert_eq!(state.seq, *seq, "order key matches the request");
+        for (id, state) in &self.requests {
+            let seq = &state.seq;
+            assert!(self.parked.get(seq).is_none_or(|parked| parked == id), "parked key matches the request");
             assert_eq!(self.parked.contains_key(seq), !state.in_session, "parked iff not in session");
             parked += usize::from(!state.in_session);
             timeout_timer += usize::from(state.in_session && state.request.flags.timeout_timer);
@@ -1250,9 +1259,9 @@ impl RpcClient {
 
     /// Every request still open, oldest first, with what this client learned about each.
     pub fn into_pending(mut self) -> Vec<PendingRequest> {
-        let order = std::mem::take(&mut self.order);
+        let order = self.submission_order();
         let mut pending = Vec::with_capacity(order.len());
-        for id in order.into_values() {
+        for id in order {
             if let Some(mut state) = self.requests.remove(&id) {
                 state.reached_server |= state.in_session && self.session.may_have_run(QueryId::from(id));
                 state.sends += self.session.take_sends(QueryId::from(id));
@@ -1263,14 +1272,21 @@ impl RpcClient {
     }
 
     pub fn into_requests(mut self) -> Vec<RpcRequest> {
-        let order = std::mem::take(&mut self.order);
+        let order = self.submission_order();
         let mut requests = Vec::with_capacity(order.len());
-        for id in order.into_values() {
+        for id in order {
             if let Some(state) = self.requests.remove(&id) {
                 requests.push(state.request);
             }
         }
         requests
+    }
+
+    /// The open requests, oldest submission first.
+    pub(super) fn submission_order(&self) -> Vec<RequestId> {
+        let mut order: Vec<(u64, RequestId)> = self.requests.iter().map(|(id, state)| (state.seq, *id)).collect();
+        order.sort_unstable();
+        order.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn drain_events(&mut self) -> Vec<RpcEvent> {

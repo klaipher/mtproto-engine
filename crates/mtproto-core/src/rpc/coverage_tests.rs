@@ -61,6 +61,26 @@ fn open_requests_are_handed_over_in_submission_order() {
     assert_eq!(requests[0].body, call(5));
 }
 
+/// The submission order survives answers in another order and requests that left the session and
+/// came back (a flood wait re-parks one); ids say nothing about it.
+#[test]
+fn submission_order_is_kept_whatever_the_ids_and_the_answers() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    let tags = [90u32, 30, 50, 10, 70, 20];
+    for tag in tags {
+        h.send(tag, RequestFlags::default());
+    }
+    let calls = h.flush_calls();
+    let msg_id = |tag: u32| calls.iter().find(|call| call.2 == tag).unwrap().0;
+    h.reply(vec![
+        Outgoing::Content(rpc_result(msg_id(70), &[1, 0, 0, 0])),
+        Outgoing::Content(rpc_error(msg_id(30), 420, "FLOOD_WAIT_5")),
+        Outgoing::Content(rpc_result(msg_id(90), &[1, 0, 0, 0])),
+    ]);
+    let pending: Vec<u64> = h.client.into_requests().iter().map(|request| request.id.0).collect();
+    assert_eq!(pending, vec![30, 50, 10, 20]);
+}
+
 /// A transport-level rejection (-429/-444) means the server never read the packet: the call goes again
 /// as a new message rather than as a retransmission the server would deduplicate.
 #[test]
