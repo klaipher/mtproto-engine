@@ -26,6 +26,9 @@ command-line tool that implements exactly the same contract.
 | `--rate N` | `steady`/`mixed`: requests per second on the main session |
 | `--duration SECONDS` | `steady`: how long to issue requests |
 | `--deadline SECONDS` | hard stop; requests still pending at the deadline count as failed |
+| `--worker-threads N` | Rust client: engine reactor threads (0: the engine's default, half the cores, 2 to 4; an iPhone gets 3) |
+| `--worker-idle-disconnect SECONDS` | Rust client: worker sessions as the iOS app sets them up (not kept connected, disconnected after this many idle seconds); 0 keeps them connected |
+| `--request-log 0\|1` | Rust client: `0` leaves `requests` out of the report and sends `issued` instead (million-call runs) |
 
 ## Fake-server calls
 
@@ -56,6 +59,7 @@ and verification wrappers, answers `ping`/`ping_delay_disconnect`, `get_future_s
 | `mixed` | `media` plus small calls on the main session at `--rate`/s for the whole media run; latency is reported for the small calls only |
 | `steady` | one small call every `1/--rate` s for `--duration` s on the main session; every request is kept until it completes or the deadline |
 | `real-config` | `--requests` real-server calls with at most `--concurrency` outstanding |
+| `idle` | Rust client: one small call on the main session and one sized call (`--part-size`) on each of `--sessions` worker sessions, a second to settle, then nothing for `--duration` s while only the engine's own timers run; the report's `idle` window covers that quiet stretch |
 
 ## Output
 
@@ -71,6 +75,13 @@ Exactly one JSON object on stdout, last line:
 `bytes` is the total response payload bytes of completed sized calls; `throughput_mbps` is
 megabytes (10^6 bytes) of that payload per second of `elapsed`. `latency_ms` covers completed
 requests (for `mixed`: only the small calls on the main session).
+
+The Rust client adds `usage` (its own `proc_pid_rusage(RUSAGE_INFO_V6)` at the end: CPU and
+P-core CPU seconds, interrupt and package-idle wake-ups, instructions and cycles in total and on
+P-cores, the kernel's energy estimate in nJ, the lifetime peak footprint), `threads` (per engine
+reactor thread, thread 0 first: `polls`, `timer_wakes`, `waker_wakes`, `immediate_polls`,
+`io_events`, `packets_sent`, from the engine's `bench-stats` feature) and, for `idle`, an `idle`
+object with `seconds` and the same `usage` and `threads` counted over the quiet stretch only.
 
 `requests` lists, per request in issue order, `[sent_at, completed_at]` in seconds since the
 workload started (`completed_at` is `null` for failed requests). The orchestrator derives recovery

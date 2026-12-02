@@ -1,6 +1,7 @@
 mod args;
 mod client;
 mod cluster;
+mod gzipbench;
 mod heap;
 mod json;
 mod orchestrator;
@@ -8,6 +9,7 @@ mod replay;
 mod report;
 mod soak;
 mod triage;
+mod usage;
 
 use args::ClientArgs;
 use orchestrator::EngineBinary;
@@ -19,6 +21,8 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     match arguments.get(1).map(String::as_str) {
         Some("client") => {
+            // The app has no counting allocator: keep its shared atomic out of the measured client.
+            heap::stop_counting();
             let args = ClientArgs::parse(&arguments[2..]);
             let report = client::run(args);
             println!("{}", report.to_json());
@@ -33,9 +37,19 @@ fn main() {
             let mut out: Option<String> = None;
             let mut only: Option<String> = None;
             let mut repeat = 1usize;
+            let mut clients: Vec<(String, String)> = Vec::new();
+            let mut jobs = 1usize;
+            let mut duration: Option<f64> = None;
             let mut iter = arguments[2..].iter();
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
+                    "--client" => {
+                        let spec = iter.next().expect("--client LABEL=PATH");
+                        let (label, path) = spec.split_once('=').expect("--client LABEL=PATH");
+                        clients.push((label.to_string(), path.to_string()));
+                    }
+                    "--jobs" => jobs = iter.next().and_then(|v| v.parse().ok()).expect("jobs"),
+                    "--duration" => duration = iter.next().and_then(|v| v.parse().ok()),
                     "--mtprotokit" => mtprotokit = iter.next().cloned(),
                     "--tdlib" => tdlib = iter.next().cloned(),
                     "--tdlib-http" => tdlib_http = iter.next().cloned(),
@@ -48,12 +62,15 @@ fn main() {
                     other => panic!("unknown argument {other}"),
                 }
             }
-            let mut engines = vec![EngineBinary {
-                label: "rust".into(),
-                path: arguments[0].clone(),
-                prefix: vec!["client".into()],
-                transport: None,
-            }];
+            // `--client LABEL=PATH` (repeatable) runs other builds of this bench's Rust client instead of
+            // this binary's own, for A/B comparisons against the same server and links.
+            if clients.is_empty() {
+                clients.push(("rust".into(), arguments[0].clone()));
+            }
+            let mut engines: Vec<EngineBinary> = clients
+                .into_iter()
+                .map(|(label, path)| EngineBinary { label, path, prefix: vec!["client".into()], transport: None })
+                .collect();
             if let Some(path) = mtprotokit {
                 engines.push(EngineBinary { label: "mtprotokit".into(), path, prefix: Vec::new(), transport: None });
             }
@@ -68,11 +85,19 @@ fn main() {
                     transport: Some("http".into()),
                 });
             }
-            let mut results = Vec::new();
             let mut scenarios = orchestrator::suite(&suite_name, include_real);
             for scenario in &mut scenarios {
-                scenario.args.online = online;
+                scenario.args.online |= online;
+                // `--duration S` shortens (or lengthens) the timed scenarios (steady, idle) for a quick check.
+                if let Some(seconds) = duration
+                    && matches!(scenario.args.workload.as_str(), "steady" | "idle")
+                {
+                    scenario.args.deadline += seconds - scenario.args.duration;
+                    scenario.args.duration = seconds;
+                }
             }
+            // Rounds alternate the engines' order (A B, B A, ...), so neither always runs first.
+            let mut work = Vec::new();
             for (index, scenario) in scenarios.iter().enumerate() {
                 if let Some(filter) = &only
                     && !scenario.name.contains(filter.as_str())
@@ -80,7 +105,11 @@ fn main() {
                     continue;
                 }
                 for round in 0..repeat {
-                    for engine in &engines {
+                    let mut order: Vec<&EngineBinary> = engines.iter().collect();
+                    if round % 2 == 1 {
+                        order.reverse();
+                    }
+                    for engine in order {
                         if let Some(reason) = engine.unsupported(scenario) {
                             if round == 0 {
                                 eprintln!(
@@ -93,31 +122,58 @@ fn main() {
                             }
                             continue;
                         }
-                        eprintln!(
-                            "[{}/{}] {} — {} (round {})",
-                            index + 1,
-                            scenarios.len(),
-                            scenario.name,
-                            engine.label,
-                            round + 1
-                        );
-                        let result = orchestrator::run(scenario, engine, 1000 + index as u64 * 7 + round as u64);
-                        eprintln!(
-                            "{}",
-                            orchestrator::markdown(std::slice::from_ref(&result)).lines().nth(2).unwrap_or("")
-                        );
-                        results.push(result);
+                        work.push((work.len(), index, round, engine.clone()));
                     }
                 }
             }
+            // `--jobs N` runs N clients at once: only for scenarios that mostly sleep (nanogram-idle).
+            let total = scenarios.len();
+            let queue = std::sync::Mutex::new(work.into_iter());
+            let collected = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..jobs.max(1) {
+                    scope.spawn(|| {
+                        loop {
+                            let next = queue.lock().unwrap().next();
+                            let Some((order, index, round, engine)) = next else {
+                                break;
+                            };
+                            let scenario = &scenarios[index];
+                            eprintln!(
+                                "[{}/{}] {} — {} (round {})",
+                                index + 1,
+                                total,
+                                scenario.name,
+                                engine.label,
+                                round + 1
+                            );
+                            let result = orchestrator::run(scenario, &engine, 1000 + index as u64 * 7 + round as u64);
+                            eprintln!(
+                                "{}",
+                                orchestrator::markdown(std::slice::from_ref(&result)).lines().nth(2).unwrap_or("")
+                            );
+                            collected.lock().unwrap().push((order, result));
+                        }
+                    });
+                }
+            });
+            let mut collected = collected.into_inner().unwrap();
+            collected.sort_by_key(|(order, _)| *order);
+            let results: Vec<_> = collected.into_iter().map(|(_, result)| result).collect();
             let table = orchestrator::markdown(&results);
-            println!("{table}");
+            let summary = orchestrator::summary(&results);
+            println!("{table}\n{summary}");
             if let Some(path) = out {
-                std::fs::write(format!("{path}.md"), &table).expect("write markdown");
+                std::fs::write(format!("{path}.md"), format!("{table}\n{summary}")).expect("write markdown");
                 std::fs::write(format!("{path}.json"), orchestrator::json(&results)).expect("write json");
             }
         }
         Some("serve") => soak::serve(),
+        Some("gzip") => gzipbench::run(&arguments[2..], &arguments[0]),
+        Some("gzip-child") => {
+            heap::stop_counting();
+            gzipbench::child(&arguments[2..]);
+        }
         Some("replay") => replay::run(replay::ReplayArgs::parse(&arguments[2..])),
         Some("triage") => triage::run(triage::TriageArgs::parse(&arguments[2..])),
         Some("proxy") => {
