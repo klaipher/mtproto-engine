@@ -10,7 +10,14 @@
 //!   16 KB chunks into a buffer sized from the gzip trailer);
 //! - `inflate`: the raw deflate stream inflated in one call into an exact-size buffer (the floor
 //!   for this inflater);
-//! - `crc32`: the CRC-32 `GzDecoder` computes over the output.
+//! - `crc32`: the CRC-32 `GzDecoder` computes over the output;
+//! - `gzip`: the engine's request compression (`mtproto_core::tl::mtproto::gzip`, default level),
+//!   per byte of input.
+//!
+//! Two cases come after the baseline's six: `small-1k`, a short answer, and `langpack-300k`, string
+//! tables that compress about 4x as real language packs and long text do. Each method's heap use is
+//! taken from one call with the bench's allocation counter on (allocations, bytes, the most held at
+//! once); the timed calls run with it off.
 //!
 //! `mtproto-bench gzip` runs `gzip-child` processes (one per round and build, alternating builds),
 //! each timing every case for `--seconds` of thread CPU time, and prints median (best).
@@ -22,6 +29,7 @@ use flate2::{Crc, Decompress, FlushDecompress};
 use mtproto_engine::mtproto_core::tl::Writer;
 use mtproto_engine::mtproto_core::tl::mtproto::{MAX_UNPACKED_SIZE, gunzip, gzip};
 
+use crate::heap::{HeapProbe, HeapUse};
 use crate::json::Value;
 use crate::usage::{Usage, thread_cpu_seconds};
 
@@ -371,6 +379,61 @@ fn dialogs(seed: u64, target: usize) -> Vec<u8> {
     writer.into_inner()
 }
 
+/// `langPackDifference`-like, about `target` bytes: string keys sharing prefixes with English text
+/// values, some with placeholders and plural forms. Compresses about 4x.
+fn langpack(seed: u64, target: usize) -> Vec<u8> {
+    const SECTIONS: &[&str] = &[
+        "lng_settings_",
+        "lng_profile_",
+        "lng_chat_",
+        "lng_media_",
+        "lng_call_",
+        "lng_channel_",
+        "lng_group_",
+        "lng_privacy_",
+        "lng_notification_",
+        "lng_story_",
+        "lng_premium_",
+        "lng_payments_",
+        "lng_bot_",
+    ];
+    let mut rng = Rng(seed);
+    let mut strings = Writer::new();
+    let mut count = 0;
+    while strings.as_slice().len() < target {
+        let section = SECTIONS[rng.skewed(SECTIONS.len())];
+        let key_words = 1 + rng.below(2) as usize;
+        let key = format!("{section}{}_{count}", text(&mut rng, key_words).replace(' ', "_"));
+        let value_words = 2 + rng.skewed(24);
+        let mut value = text(&mut rng, value_words);
+        if rng.below(4) == 0 {
+            value.push_str(" {count}");
+        }
+        if rng.below(6) == 0 {
+            // langPackStringPluralized: one, other
+            strings.write_u32(0x6c47ac9f);
+            strings.write_i32(0x2 | 0x10);
+            strings.write_bytes(key.as_bytes());
+            strings.write_bytes(value.as_bytes());
+            strings.write_bytes(format!("{value}s").as_bytes());
+        } else {
+            strings.write_u32(0xcad181f6);
+            strings.write_bytes(key.as_bytes());
+            strings.write_bytes(value.as_bytes());
+        }
+        count += 1;
+    }
+    let mut writer = Writer::new();
+    writer.write_u32(0xf385c1f6);
+    writer.write_bytes(b"uk");
+    writer.write_i32(0);
+    writer.write_i32(31_337);
+    writer.write_u32(VECTOR);
+    writer.write_i32(count);
+    writer.write_raw(strings.as_slice());
+    writer.into_inner()
+}
+
 pub struct Case {
     pub name: &'static str,
     pub raw: Vec<u8>,
@@ -385,6 +448,8 @@ pub fn cases() -> Vec<Case> {
         ("dialogs-200k", dialogs(14, 200 * 1024)),
         ("dialogs-500k", dialogs(15, 500 * 1024)),
         ("difference-2m", dialogs(16, 2 * 1024 * 1024)),
+        ("small-1k", messages(17, 4)),
+        ("langpack-300k", langpack(18, 300 * 1024)),
     ];
     raw.into_iter().map(|(name, raw)| Case { name, packed: gzip(&raw), raw }).collect()
 }
@@ -404,8 +469,15 @@ fn crc32(data: &[u8]) -> u32 {
     crc.sum()
 }
 
-/// Times one case and method for at least `seconds` of thread CPU time.
-fn time(seconds: f64, mut call: impl FnMut()) -> (u64, f64, u64) {
+/// The heap use of one call (the allocation counter on), then the call timed for at least `seconds` of
+/// thread CPU time with the counter off.
+fn time(seconds: f64, mut call: impl FnMut()) -> (u64, f64, u64, HeapUse) {
+    call();
+    crate::heap::start_counting();
+    let probe = HeapProbe::start();
+    call();
+    let heap = probe.finish();
+    crate::heap::stop_counting();
     for _ in 0..3 {
         call();
     }
@@ -424,7 +496,7 @@ fn time(seconds: f64, mut call: impl FnMut()) -> (u64, f64, u64) {
     let spent = thread_cpu_seconds() - started;
     let instructions =
         Usage::current().zip(usage_before).map(|(after, before)| after.since(&before).instructions).unwrap_or(0);
-    (calls, spent, instructions)
+    (calls, spent, instructions, heap)
 }
 
 /// `gzip-child --seconds S`: one JSON line per case and method.
@@ -441,7 +513,7 @@ pub fn child(arguments: &[String]) {
         let unpacked = gunzip(&case.packed, MAX_UNPACKED_SIZE).expect("gunzip");
         assert!(unpacked == case.raw, "{}: gunzip does not give back the payload", case.name);
         assert!(inflate_raw(&case.packed, case.raw.len()) == case.raw, "{}: raw inflate differs", case.name);
-        let methods: [Method<'_>; 3] = [
+        let methods: [Method<'_>; 4] = [
             ("gunzip", Box::new(|| drop(std::hint::black_box(gunzip(&case.packed, MAX_UNPACKED_SIZE))))),
             ("inflate", Box::new(|| drop(std::hint::black_box(inflate_raw(&case.packed, case.raw.len()))))),
             (
@@ -450,9 +522,10 @@ pub fn child(arguments: &[String]) {
                     std::hint::black_box(crc32(&case.raw));
                 }),
             ),
+            ("gzip", Box::new(|| drop(std::hint::black_box(gzip(&case.raw))))),
         ];
         for (method, call) in methods {
-            let (calls, spent, instructions) = time(seconds, call);
+            let (calls, spent, instructions, heap) = time(seconds, call);
             println!(
                 "{}",
                 Value::Object(vec![
@@ -463,6 +536,9 @@ pub fn child(arguments: &[String]) {
                     ("calls".into(), Value::Number(calls as f64)),
                     ("cpu".into(), Value::Number(spent)),
                     ("instructions".into(), Value::Number(instructions as f64)),
+                    ("allocations".into(), Value::Number(heap.allocations as f64)),
+                    ("allocated".into(), Value::Number(heap.allocated as f64)),
+                    ("peak".into(), Value::Number(heap.peak as f64)),
                 ])
                 .to_json()
             );
@@ -481,6 +557,9 @@ struct Sample {
     packed: f64,
     micros: f64,
     instructions_per_byte: f64,
+    allocations: f64,
+    allocated: f64,
+    peak: f64,
 }
 
 /// `gzip [--rounds N] [--seconds S] [--client LABEL=PATH]... [--out PREFIX]`.
@@ -534,6 +613,9 @@ pub fn run(arguments: &[String], own_path: &str) {
                     packed: number("packed"),
                     micros: number("cpu") / number("calls") * 1e6,
                     instructions_per_byte: number("instructions") / number("calls") / raw,
+                    allocations: number("allocations"),
+                    allocated: number("allocated"),
+                    peak: number("peak"),
                 });
             }
             let status = child.wait().expect("gzip-child");
@@ -560,7 +642,7 @@ fn summary(samples: &[Sample], rounds: usize) -> String {
         }
     };
     let mut out = format!(
-        "gzip_packed decode, {rounds} rounds: thread CPU µs per call and MB/s of unpacked output, median (best); instructions per unpacked byte, median.\n\n| Payload | Raw KB | Packed KB | Ratio | Method | Build | µs/call | MB/s | Instr/byte |\n|---|---|---|---|---|---|---|---|---|\n"
+        "gzip_packed decode (and `gzip`: request compression), {rounds} rounds: thread CPU µs per call and MB/s of unpacked (raw) bytes, median (best); instructions per raw byte, median; heap use of one call: allocations, KB allocated, peak KB held at once.\n\n| Payload | Raw KB | Packed KB | Ratio | Method | Build | µs/call | MB/s | Instr/byte | Allocs | Alloc KB | Peak KB |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n"
     );
     let mut keys: Vec<(String, String, String)> = Vec::new();
     for sample in samples {
@@ -578,7 +660,7 @@ fn summary(samples: &[Sample], rounds: usize) -> String {
         let best = micros.iter().copied().fold(f64::INFINITY, f64::min);
         let med = median(micros.clone());
         out.push_str(&format!(
-            "| {case} | {:.1} | {:.1} | {:.2} | {method} | {client} | {:.1} ({:.1}) | {:.0} ({:.0}) | {:.2} |\n",
+            "| {case} | {:.1} | {:.1} | {:.2} | {method} | {client} | {:.1} ({:.1}) | {:.0} ({:.0}) | {:.2} | {:.0} | {:.1} | {:.1} |\n",
             raw / 1024.0,
             packed / 1024.0,
             raw / packed,
@@ -587,6 +669,9 @@ fn summary(samples: &[Sample], rounds: usize) -> String {
             raw / med,
             raw / best,
             median(rows.iter().map(|s| s.instructions_per_byte).collect()),
+            median(rows.iter().map(|s| s.allocations).collect()),
+            median(rows.iter().map(|s| s.allocated).collect()) / 1024.0,
+            median(rows.iter().map(|s| s.peak).collect()) / 1024.0,
         ));
     }
     out
@@ -604,13 +689,21 @@ mod tests {
                 "dialogs-200k" => 200 * 1024,
                 "dialogs-500k" => 500 * 1024,
                 "difference-2m" => 2 * 1024 * 1024,
+                "small-1k" => 1024,
+                "langpack-300k" => 300 * 1024,
                 _ => case.raw.len(),
             };
             let size = case.raw.len() as f64;
             assert!(size > target as f64 * 0.7 && size < target as f64 * 1.4, "{}: {} bytes", case.name, size);
-            // Text, ids and peers compress; hashes, file references and thumbnails do not.
+            // Text, ids and peers compress; hashes, file references and thumbnails do not. String
+            // tables compress about 4x; a 1 KB answer hardly at all.
             let ratio = size / case.packed.len() as f64;
-            assert!(ratio > 1.5 && ratio < 6.0, "{}: ratio {ratio}", case.name);
+            let (low, high) = match case.name {
+                "langpack-300k" => (3.0, 6.0),
+                "small-1k" => (1.2, 6.0),
+                _ => (1.5, 6.0),
+            };
+            assert!(ratio > low && ratio < high, "{}: ratio {ratio}", case.name);
             assert_eq!(gunzip(&case.packed, MAX_UNPACKED_SIZE).unwrap(), case.raw);
             assert_eq!(inflate_raw(&case.packed, case.raw.len()), case.raw);
             assert_eq!(
