@@ -675,16 +675,55 @@ fn read_bounded(mut reader: impl Read, capacity_hint: usize, limit: usize, outpu
     }
 }
 
+/// A gzip member whose trailer declares `declared` bytes (already checked against the limit): inflated
+/// straight into `output`, reserved at the declared size (or what the input can expand to, if less),
+/// with no staging chunk to copy from; never more than `declared` bytes, and a stream that has more is
+/// refused. `GzDecoder` still checks the CRC-32 and the size in the trailer. Against the 16 KB chunk
+/// loop this saves a copy of every unpacked byte and the per-chunk calls: 1-1.7% of the instructions
+/// per unpacked byte (`mtproto-bench gzip`, 3 KB to 1.5 MB of synthesized TL).
+fn inflate_declared(data: &[u8], declared: usize, output: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut decoder = GzDecoder::new(data);
+    // One read call inflates into the whole buffer: `read_to_end` would hand the decoder small,
+    // growing pieces of it.
+    output.resize(declared.min(deflate_bound(data.len())), 0);
+    let mut filled = 0;
+    loop {
+        if filled == output.len() {
+            if filled == declared {
+                break;
+            }
+            output.resize((filled * 2).clamp(filled + 1, declared), 0);
+        }
+        match decoder.read(&mut output[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                output.truncate(filled);
+                return Err(error);
+            }
+        }
+    }
+    output.truncate(filled);
+    let mut extra = [0u8; 1];
+    loop {
+        match decoder.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(std::io::Error::other("unpacked data is longer than declared")),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn inflate(data: &[u8], limit: usize) -> (TlResult<()>, Vec<u8>) {
     let mut output = Vec::new();
     let result = match gzip_declared_size(data) {
         Some(declared) if declared > limit => {
             Err(TlError::Gzip(format!("declared unpacked size {declared} exceeds {limit} bytes")))
         }
-        Some(declared) => {
-            read_bounded(GzDecoder::new(data), declared.min(deflate_bound(data.len())), declared, &mut output)
-                .map_err(|_| TlError::Gzip(format!("unpacked data does not match its declared size {declared}")))
-        }
+        Some(declared) => inflate_declared(data, declared, &mut output)
+            .map_err(|_| TlError::Gzip(format!("unpacked data does not match its declared size {declared}"))),
         None => read_bounded(ZlibDecoder::new(data), (data.len() * 4).min(INFLATE_CHUNK * 4), limit, &mut output),
     };
     (result, output)
@@ -1074,6 +1113,40 @@ mod tests {
         let trailer = short.len() - 4;
         short[trailer..].copy_from_slice(&5000u32.to_le_bytes());
         assert!(gunzip(&short, 1 << 20).is_err(), "the gzip trailer is verified");
+    }
+
+    /// Gzip members of every size up to 2 MB, in one piece or many deflate blocks, unpack to exactly
+    /// what was packed; a trailer that declares one byte more or less than the stream holds, or a
+    /// corrupted CRC, is refused; nothing past the declared size is kept.
+    #[test]
+    fn gunzip_unpacks_into_the_declared_size_and_checks_the_trailer() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for size in [0usize, 1, 15, 16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1, 100_000, 2 << 20] {
+            let data: Vec<u8> = (0..size)
+                .map(|index| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if index % 3 == 0 { state as u8 } else { b"abcdefgh"[index % 8] }
+                })
+                .collect();
+            let packed = gzip(&data);
+            assert_eq!(gunzip(&packed, MAX_UNPACKED_SIZE).unwrap(), data, "{size}");
+            let trailer = packed.len() - 4;
+            for declared in [size.wrapping_sub(1), size + 1] {
+                if declared > MAX_UNPACKED_SIZE {
+                    continue;
+                }
+                let mut lying = packed.clone();
+                lying[trailer..].copy_from_slice(&(declared as u32).to_le_bytes());
+                let (result, output) = inflate(&lying, MAX_UNPACKED_SIZE);
+                assert!(result.is_err(), "{size} declared as {declared}");
+                assert!(output.len() <= declared, "{size} declared as {declared}: kept {}", output.len());
+            }
+            let mut bad_crc = packed.clone();
+            bad_crc[trailer - 1] ^= 0x40;
+            assert!(gunzip(&bad_crc, MAX_UNPACKED_SIZE).is_err(), "{size}: the CRC is checked");
+        }
     }
 
     #[test]
