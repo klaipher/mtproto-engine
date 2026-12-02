@@ -1,7 +1,7 @@
 mod handover;
 mod wrap;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 pub use wrap::{
     ApiEnvironment, ClientProxy, INIT_CONNECTION, INPUT_CLIENT_PROXY, INVOKE_WITH_APNS_SECRET, INVOKE_WITH_RECAPTCHA,
@@ -9,6 +9,7 @@ pub use wrap::{
 };
 
 use crate::crypto::SecureRandom;
+use crate::id_hash::IdMap;
 use crate::msg_id::msg_id_time;
 use crate::session::{
     LeadGateOpen,
@@ -345,7 +346,7 @@ pub struct RpcClient {
     environment: Option<ApiEnvironment>,
     stored_init_hash: Option<String>,
     init_generation: u64,
-    requests: HashMap<RequestId, RequestState>,
+    requests: IdMap<RequestId, RequestState>,
     order: BTreeMap<u64, RequestId>,
     parked: BTreeMap<u64, RequestId>,
     next_seq: u64,
@@ -371,7 +372,7 @@ impl RpcClient {
             environment,
             stored_init_hash,
             init_generation: 0,
-            requests: HashMap::new(),
+            requests: IdMap::default(),
             order: BTreeMap::new(),
             parked: BTreeMap::new(),
             next_seq: 0,
