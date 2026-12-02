@@ -17,6 +17,25 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
+/// Incremental SHA-256, for hashing a message while it is being decrypted.
+#[derive(Default)]
+pub struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
 pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for part in parts {
@@ -46,5 +65,10 @@ mod tests {
         let b = b"world";
         assert_eq!(sha1_parts(&[a, b]), sha1(b"hello world"));
         assert_eq!(sha256_parts(&[a, b, b""]), sha256(b"hello world"));
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(a);
+        hasher.update(b"");
+        hasher.update(b);
+        assert_eq!(hasher.finalize(), sha256(b"hello world"));
     }
 }

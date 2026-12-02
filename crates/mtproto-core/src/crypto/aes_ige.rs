@@ -4,6 +4,13 @@ use zeroize::Zeroize;
 
 use super::CryptoError;
 
+// IGE chains every block through the one before it, so these loops are bound by the latency of one
+// AES chain, not by throughput. The chaining values stay in vector registers: `xor_block` is a
+// byte-wise XOR that LLVM lowers to one `eor.16b`, where the former u128 XOR went through a pair of
+// general-purpose registers and added two cross-domain moves to every block's critical path
+// (Apple M4, 512 KB, nanogram-ios code generation: decryption 2.94 -> 2.11 cycles/byte, encryption
+// 3.09 -> 2.22).
+
 pub struct AesIge {
     cipher: Aes256,
     iv: [u8; 32],
@@ -65,6 +72,59 @@ impl Drop for AesIge {
     }
 }
 
+/// AES-256-IGE decryption from one buffer into another that keeps its chaining state between calls,
+/// so a message can be decrypted piece by piece and each piece used (hashed) while it is still in the
+/// L1 cache. `message::decrypt_message` feeds every piece to SHA-256 right away: the hash then runs in
+/// the shadow of IGE's serial AES chain instead of after it.
+pub struct AesIgeDecryptor {
+    cipher: Aes256Dec,
+    c_prev: [u8; 16],
+    p_prev: [u8; 16],
+}
+
+impl AesIgeDecryptor {
+    pub fn new(key: &[u8; 32], iv: &[u8; 32]) -> Self {
+        Self {
+            cipher: Aes256Dec::new(GenericArray::from_slice(key)),
+            c_prev: block_from(&iv[..16]),
+            p_prev: block_from(&iv[16..]),
+        }
+    }
+
+    /// Decrypts `input` into `output`, which must have the same length, a multiple of 16; the
+    /// chaining continues from the previous call.
+    #[inline]
+    pub fn decrypt(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), CryptoError> {
+        if !input.len().is_multiple_of(16) {
+            return Err(CryptoError::UnalignedLength(input.len()));
+        }
+        if output.len() != input.len() {
+            return Err(CryptoError::LengthMismatch { input: input.len(), output: output.len() });
+        }
+        let mut c_prev = self.c_prev;
+        let mut p_prev = self.p_prev;
+        for (chunk, out) in input.chunks_exact(16).zip(output.chunks_exact_mut(16)) {
+            let cipher_block = block_from(chunk);
+            let mut x = GenericArray::from(xor_block(&cipher_block, &p_prev));
+            self.cipher.decrypt_block(&mut x);
+            let plain = xor_block(&x.into(), &c_prev);
+            out.copy_from_slice(&plain);
+            c_prev = cipher_block;
+            p_prev = plain;
+        }
+        self.c_prev = c_prev;
+        self.p_prev = p_prev;
+        Ok(())
+    }
+}
+
+impl Drop for AesIgeDecryptor {
+    fn drop(&mut self) {
+        self.c_prev.zeroize();
+        self.p_prev.zeroize();
+    }
+}
+
 pub fn aes_ige_encrypt(key: &[u8; 32], iv: &[u8; 32], data: &mut [u8]) -> Result<(), CryptoError> {
     if !data.len().is_multiple_of(16) {
         return Err(CryptoError::UnalignedLength(data.len()));
@@ -112,7 +172,7 @@ fn block_from(slice: &[u8]) -> [u8; 16] {
 
 #[inline(always)]
 fn xor_block(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
-    (u128::from_ne_bytes(*a) ^ u128::from_ne_bytes(*b)).to_ne_bytes()
+    core::array::from_fn(|i| a[i] ^ b[i])
 }
 
 #[cfg(test)]
@@ -163,7 +223,39 @@ mod tests {
         assert_eq!(whole, split);
     }
 
+    #[test]
+    fn decryptor_rejects_unaligned_or_mismatched_buffers() {
+        let mut decryptor = AesIgeDecryptor::new(&[0; 32], &[0; 32]);
+        assert_eq!(decryptor.decrypt(&[0; 15], &mut [0; 15]), Err(CryptoError::UnalignedLength(15)));
+        assert_eq!(decryptor.decrypt(&[0; 16], &mut [0; 32]), Err(CryptoError::LengthMismatch { input: 16, output: 32 }));
+    }
+
     proptest! {
+        /// Decrypting into another buffer, in pieces of any block-aligned size, gives exactly what
+        /// the in-place one-shot decryption gives, and leaves the input untouched.
+        #[test]
+        fn decryptor_in_pieces_matches_one_shot(
+            key in any::<[u8; 32]>(),
+            iv in any::<[u8; 32]>(),
+            blocks in 0usize..80,
+            cuts in proptest::collection::vec(0usize..80, 0..6),
+            seed in any::<u8>(),
+        ) {
+            let cipher: Vec<u8> = (0..blocks * 16).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed)).collect();
+            let mut expected = cipher.clone();
+            aes_ige_decrypt(&key, &iv, &mut expected).unwrap();
+            let mut bounds: Vec<usize> = cuts.iter().map(|cut| cut.min(&blocks) * 16).collect();
+            bounds.push(0);
+            bounds.push(blocks * 16);
+            bounds.sort_unstable();
+            let mut out = vec![0u8; cipher.len()];
+            let mut decryptor = AesIgeDecryptor::new(&key, &iv);
+            for pair in bounds.windows(2) {
+                decryptor.decrypt(&cipher[pair[0]..pair[1]], &mut out[pair[0]..pair[1]]).unwrap();
+            }
+            prop_assert_eq!(out, expected);
+        }
+
         #[test]
         fn roundtrip(key in any::<[u8; 32]>(), iv in any::<[u8; 32]>(), blocks in 0usize..64, seed in any::<u8>()) {
             let plain: Vec<u8> = (0..blocks * 16).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();

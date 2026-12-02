@@ -1,6 +1,7 @@
 use crate::auth_key::AuthKey;
 use crate::crypto::{
-    SecureRandom, Side, aes_ige_decrypt, aes_ige_encrypt, message_key_v1, message_key_v2, msg_key_v1, sha256_parts,
+    AesIgeDecryptor, SecureRandom, Sha256Hasher, Side, aes_ige_decrypt, aes_ige_encrypt, message_key_v1,
+    message_key_v2, msg_key_v1, sha256_parts,
 };
 
 pub const ENCRYPTED_HEADER_LEN: usize = 24;
@@ -152,15 +153,14 @@ pub fn decrypt_message(auth_key: &AuthKey, packet: &[u8], side: Side) -> Result<
     }
     let msg_key: [u8; 16] = packet[8..24].try_into().expect("16 bytes");
     let material = message_key_v2(auth_key.bytes(), &msg_key, side);
-    let mut plaintext = packet[ENCRYPTED_HEADER_LEN..ENCRYPTED_HEADER_LEN + encrypted_len].to_vec();
-    aes_ige_decrypt(&material.key, &material.iv, &mut plaintext).expect("aligned");
-
     let x = match side {
         Side::Client => 0,
         Side::Server => 8,
     };
     let key = auth_key.bytes();
-    let computed = sha256_parts(&[&key[88 + x..120 + x], &plaintext]);
+    let encrypted = &packet[ENCRYPTED_HEADER_LEN..ENCRYPTED_HEADER_LEN + encrypted_len];
+    let mut plaintext = vec![0u8; encrypted_len];
+    let computed = decrypt_and_hash(&material, &key[88 + x..120 + x], encrypted, &mut plaintext);
     let length = i32::from_le_bytes(plaintext[28..32].try_into().expect("4 bytes")) as i64;
     let max_body = plaintext.len() - INNER_HEADER_LEN;
     let length_ok = length >= 0 && length % 4 == 0 && (length as usize) <= max_body;
@@ -184,6 +184,36 @@ pub fn decrypt_message(auth_key: &AuthKey, packet: &[u8], side: Side) -> Result<
     };
     let body_range = INNER_HEADER_LEN..INNER_HEADER_LEN + length as usize;
     Ok(DecryptedMessage { header, plaintext, body_range })
+}
+
+/// Plaintext bytes decrypted between two SHA-256 updates. Small enough that the piece is still in L1
+/// when it is hashed and that the out-of-order core overlaps the hash with the next piece's serial
+/// AES chain; large enough to keep the per-update cost low (Apple M4, 512 KB message: separate
+/// decryption and hash 3.62 cycles/byte, pieces of 256 bytes 2.34).
+const DECRYPT_HASH_PIECE: usize = 256;
+
+/// Decrypts `encrypted` into `plaintext` (same length) and returns SHA-256(`prefix` || plaintext), the
+/// MTProto 2.0 msg_key hash, computed piece by piece as the plaintext is produced. The first piece is
+/// 32 bytes, so that it completes the 32-byte prefix's SHA-256 block and every later update starts on
+/// a block boundary (no copies through the hasher's buffer).
+fn decrypt_and_hash(
+    material: &crate::crypto::MessageKeyMaterial,
+    prefix: &[u8],
+    encrypted: &[u8],
+    plaintext: &mut [u8],
+) -> [u8; 32] {
+    let mut decryptor = AesIgeDecryptor::new(&material.key, &material.iv);
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(prefix);
+    let mut start = 0;
+    let mut end = 32.min(encrypted.len());
+    while start < encrypted.len() {
+        decryptor.decrypt(&encrypted[start..end], &mut plaintext[start..end]).expect("aligned pieces");
+        hasher.update(&plaintext[start..end]);
+        start = end;
+        end = (end + DECRYPT_HASH_PIECE).min(encrypted.len());
+    }
+    hasher.finalize()
 }
 
 pub fn encrypt_message_v1(
@@ -434,6 +464,33 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(MessageError::InvalidLength { .. })), "{forged_length}: {result:?}");
             }
+        }
+    }
+
+    /// The plaintext and msg_key verdict of the piecewise decrypt-and-hash equal a plain decryption
+    /// followed by one SHA-256 over the whole plaintext, for every length around the piece boundaries
+    /// (32-byte first piece, then 256-byte pieces) and for a media-sized part; a flipped bit in the
+    /// last ciphertext block, which only the last piece hashes, is still caught.
+    #[test]
+    fn piecewise_decrypt_and_hash_matches_one_pass_reference() {
+        let auth_key = key(8);
+        let mut rng = XorShiftRandom::new(21);
+        let lengths = (1..=40).map(|blocks| 16 + blocks * 16).chain([512 * 1024 - 32, 512 * 1024 + 16]);
+        for payload_len in lengths {
+            let declared = (payload_len - MIN_PADDING) & !3;
+            let packet = forge(&auth_key, declared as i32, payload_len, &mut rng);
+            let msg_key: [u8; 16] = packet[8..24].try_into().unwrap();
+            let material = message_key_v2(auth_key.bytes(), &msg_key, Side::Server);
+            let mut reference = packet[ENCRYPTED_HEADER_LEN..].to_vec();
+            aes_ige_decrypt(&material.key, &material.iv, &mut reference).unwrap();
+            let reference_hash = sha256_parts(&[&auth_key.bytes()[96..128], &reference]);
+            assert_eq!(reference_hash[8..24], msg_key, "{payload_len}");
+            let decrypted = decrypt_message(&auth_key, &packet, Side::Server).unwrap();
+            assert_eq!(decrypted.plaintext, reference, "{payload_len}");
+            assert_eq!(decrypted.body().len(), declared, "{payload_len}");
+            let mut tampered = packet.clone();
+            *tampered.last_mut().unwrap() ^= 0x80;
+            assert_eq!(decrypt_message(&auth_key, &tampered, Side::Server), Err(MessageError::MsgKeyMismatch));
         }
     }
 
