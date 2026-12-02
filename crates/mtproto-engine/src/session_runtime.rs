@@ -2558,6 +2558,8 @@ impl SessionRuntime {
                 failed = Some(error);
                 break;
             }
+            #[cfg(feature = "bench-stats")]
+            crate::bench_stats::packet_sent();
         }
         if failed.is_none()
             && self.handshake.is_none()
@@ -2571,6 +2573,8 @@ impl SessionRuntime {
                     failed = Some(error);
                     break;
                 }
+                #[cfg(feature = "bench-stats")]
+                crate::bench_stats::packet_sent();
             }
         }
         if failed.is_none()

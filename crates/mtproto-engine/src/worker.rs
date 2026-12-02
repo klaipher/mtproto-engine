@@ -114,6 +114,8 @@ pub struct Worker {
     hints: Arc<crate::route_hints::RouteHints>,
     streams: Arc<crate::host_stream::HostStreams>,
     signal: Option<Arc<crate::host_stream::WorkerSignal>>,
+    #[cfg(feature = "bench-stats")]
+    counters: Option<Arc<crate::bench_stats::Counters>>,
 }
 
 impl Worker {
@@ -145,7 +147,16 @@ impl Worker {
             hints: Arc::default(),
             streams: Arc::default(),
             signal: None,
+            #[cfg(feature = "bench-stats")]
+            counters: None,
         }
+    }
+
+    /// Counts this thread's wake-ups and the packets its sessions send (`Engine::worker_stats`).
+    #[cfg(feature = "bench-stats")]
+    pub fn counting(mut self, counters: Arc<crate::bench_stats::Counters>) -> Self {
+        self.counters = Some(counters);
+        self
     }
 
     /// Lets the sessions use streams the host opens; their news reaches this worker through `signal`.
@@ -173,6 +184,10 @@ impl Worker {
 
     pub fn run(mut self) {
         let mut events = Events::with_capacity(512);
+        #[cfg(feature = "bench-stats")]
+        if let Some(counters) = &self.counters {
+            crate::bench_stats::enter(counters.clone());
+        }
         loop {
             let now = clock::now();
             let mut deadline = now.mono + MAX_POLL_WAIT;
@@ -188,6 +203,12 @@ impl Worker {
             {
                 self.callbacks.on_log(crate::types::LogLevel::Error, &format!("[MTProtoEngine] poll failed: {error}"));
                 std::thread::sleep(Duration::from_millis(50));
+            }
+            #[cfg(feature = "bench-stats")]
+            if let Some(counters) = &self.counters {
+                let waker = events.iter().any(|event| event.token() == WAKER_TOKEN);
+                let io = events.iter().filter(|event| event.token() != WAKER_TOKEN).count();
+                counters.record_poll(wait > 0.0, io, waker);
             }
             let now = clock::now();
             let mut carried: VecDeque<SessionHandle> = std::mem::take(&mut self.more_readable);
