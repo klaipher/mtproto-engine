@@ -23,8 +23,26 @@ pub const WAKER_TOKEN: Token = Token(usize::MAX);
 fn session_token(token: Token) -> Token {
     Token(token.0 - token.0 % TOKENS_PER_SESSION)
 }
+/// The longest a thread with a connection open sleeps without looking at its sessions. The engine's clock
+/// (`CLOCK_MONOTONIC`) runs on while the device sleeps and kevent's timeout does not, so after a sleep an open
+/// connection's checks run at most this much awake time late.
 const MAX_POLL_WAIT: f64 = 60.0;
 const SHRINK_INTERVAL: f64 = 30.0;
+
+/// How long `poll()` may block, given the nearest session deadline: no longer than `MAX_POLL_WAIT` while
+/// a session on the thread holds a connection open; without one, until that deadline however far, and
+/// with nothing due at all, until a command or an event (None). A thread whose sessions were idle used
+/// to wake every minute for nothing; late deadlines of sessions without a connection (a temporary key's
+/// rotation, a probe while offline) cost nothing, as the next command drives them anyway.
+fn poll_wait(deadline: Option<f64>, now: f64, holds_links: bool) -> Option<Duration> {
+    let wait = match (deadline, holds_links) {
+        (Some(at), true) => (at - now).min(MAX_POLL_WAIT),
+        (None, true) => MAX_POLL_WAIT,
+        (Some(at), false) => at - now,
+        (None, false) => return None,
+    };
+    Some(Duration::try_from_secs_f64(wait.max(0.0)).unwrap_or(Duration::MAX))
+}
 
 pub enum Command {
     Create { handle: SessionHandle, setup: Box<SessionSetup> },
@@ -190,15 +208,8 @@ impl Worker {
         }
         loop {
             let now = clock::now();
-            let mut deadline = now.mono + MAX_POLL_WAIT;
-            for session in self.sessions.values_mut() {
-                if let Some(at) = session.next_deadline(now, &self.config) {
-                    deadline = deadline.min(at);
-                }
-            }
-            let wait =
-                if self.more_readable.is_empty() { (deadline - now.mono).clamp(0.0, MAX_POLL_WAIT) } else { 0.0 };
-            if let Err(error) = self.poll.poll(&mut events, Some(Duration::from_secs_f64(wait)))
+            let wait = self.next_wait(now);
+            if let Err(error) = self.poll.poll(&mut events, wait)
                 && error.kind() != std::io::ErrorKind::Interrupted
             {
                 self.callbacks.on_log(crate::types::LogLevel::Error, &format!("[MTProtoEngine] poll failed: {error}"));
@@ -208,7 +219,7 @@ impl Worker {
             if let Some(counters) = &self.counters {
                 let waker = events.iter().any(|event| event.token() == WAKER_TOKEN);
                 let io = events.iter().filter(|event| event.token() != WAKER_TOKEN).count();
-                counters.record_poll(wait > 0.0, io, waker);
+                counters.record_poll(wait.is_none_or(|wait| !wait.is_zero()), io, waker);
             }
             let now = clock::now();
             let mut carried: VecDeque<SessionHandle> = std::mem::take(&mut self.more_readable);
@@ -260,16 +271,41 @@ impl Worker {
                 self.callbacks.on_event(SessionHandle(0), EngineEvent::RouteMemory { memory });
             });
             if now.mono - self.last_shrink > SHRINK_INTERVAL {
-                self.last_shrink = now.mono;
-                for session in self.sessions.values_mut() {
-                    session.shrink();
-                }
-                if self.sessions.is_empty() && self.scratch.capacity() > 64 * 1024 {
-                    self.scratch = vec![0u8; 64 * 1024];
-                } else if !self.sessions.is_empty() && self.scratch.len() < 256 * 1024 {
-                    self.scratch = vec![0u8; 256 * 1024];
-                }
+                self.shrink(now);
             }
+        }
+    }
+
+    /// How long the next `poll()` may block (`poll_wait`). Before a sleep longer than `SHRINK_INTERVAL`
+    /// the buffers are shrunk at once, as the turn that would have shrunk them may now be far away.
+    fn next_wait(&mut self, now: mtproto_core::session::Now) -> Option<Duration> {
+        if !self.more_readable.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let mut deadline: Option<f64> = None;
+        let mut holds_links = false;
+        for session in self.sessions.values_mut() {
+            if let Some(at) = session.next_deadline(now, &self.config) {
+                deadline = Some(deadline.map_or(at, |nearest| nearest.min(at)));
+            }
+            holds_links |= session.holds_link();
+        }
+        let wait = poll_wait(deadline, now.mono, holds_links);
+        if wait.is_none_or(|wait| wait.as_secs_f64() > SHRINK_INTERVAL) {
+            self.shrink(now);
+        }
+        wait
+    }
+
+    fn shrink(&mut self, now: mtproto_core::session::Now) {
+        self.last_shrink = now.mono;
+        for session in self.sessions.values_mut() {
+            session.shrink();
+        }
+        if self.sessions.is_empty() && self.scratch.capacity() > 64 * 1024 {
+            self.scratch = vec![0u8; 64 * 1024];
+        } else if !self.sessions.is_empty() && self.scratch.len() < 256 * 1024 {
+            self.scratch = vec![0u8; 256 * 1024];
         }
     }
 
@@ -520,6 +556,38 @@ mod tests {
         fn on_event(&self, _: SessionHandle, event: EngineEvent) {
             self.0.lock().unwrap().push(event);
         }
+    }
+
+    #[test]
+    fn a_thread_without_connections_sleeps_until_its_deadline_or_a_command() {
+        let minute = Duration::from_secs_f64(MAX_POLL_WAIT);
+        assert_eq!(poll_wait(None, 100.0, false), None, "nothing due: until a command or an event");
+        assert_eq!(poll_wait(Some(100.0 + 7200.0), 100.0, false), Some(Duration::from_secs(7200)));
+        assert_eq!(poll_wait(Some(99.0), 100.0, false), Some(Duration::ZERO));
+        assert_eq!(poll_wait(Some(100.0 + 7200.0), 100.0, true), Some(minute), "a connection is re-checked");
+        assert_eq!(poll_wait(None, 100.0, true), Some(minute));
+        assert_eq!(poll_wait(Some(100.5), 100.0, true), Some(Duration::from_millis(500)));
+
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN).unwrap());
+        let (sender, receiver) = channel();
+        let mut worker = Worker::new(
+            poll,
+            receiver,
+            sender.clone(),
+            waker,
+            Arc::default(),
+            Arc::new(Recorder::default()),
+            EngineConfig::default(),
+        );
+        let now = clock::now();
+        assert_eq!(worker.next_wait(now), None, "a thread without sessions sleeps until a command comes");
+        assert_eq!(worker.scratch.len(), 64 * 1024, "its buffer was shrunk before the long sleep");
+        let handle = SessionHandle(1);
+        let setup = SessionSetup::new(2, SessionRole::Worker { requires_auth_token: false }, vec![]);
+        sender.send(Command::Create { handle, setup: Box::new(setup) }).unwrap();
+        assert!(worker.drain_commands(now));
+        assert_eq!(worker.next_wait(now), None, "nor does one whose sessions have nothing to do");
     }
 
     #[test]
