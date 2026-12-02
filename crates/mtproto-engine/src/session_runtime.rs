@@ -1898,8 +1898,7 @@ impl SessionRuntime {
         let Some(connection) = self.connection.as_mut().filter(|connection| connection.is_established()) else {
             return;
         };
-        let (Some(acknowledged), Some(backlog)) = (connection.acknowledged_bytes(), connection.outbound_backlog())
-        else {
+        let Some((acknowledged, backlog)) = connection.send_progress() else {
             self.kernel_moving_at = now.mono;
             return;
         };

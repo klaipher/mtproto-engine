@@ -110,6 +110,30 @@ pub struct Connection {
     pub bytes_in: u64,
     pub bytes_out: u64,
     written_total: u64,
+    send_queue: SendQueueProbe,
+}
+
+/// Asks the kernel how many written bytes are still in the socket's send queue (`SO_NWRITE`, one
+/// `getsockopt` each time; for a host stream, the bytes the host has not confirmed), except when the
+/// answer is known: a queue seen empty stays empty until the next write. The reactor samples the queue
+/// on every I/O turn (`SessionRuntime::note_outbound_progress`), and during a download, where the
+/// client writes only a small request now and then, that was 3% of the reactor thread (sample, 8 GB in
+/// 512 KB parts).
+#[derive(Debug, Default)]
+struct SendQueueProbe {
+    /// `written_total` when the queue was last seen empty.
+    drained_at: std::cell::Cell<Option<u64>>,
+}
+
+impl SendQueueProbe {
+    fn queued(&self, written_total: u64, ask: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        if self.drained_at.get() == Some(written_total) {
+            return Some(0);
+        }
+        let queued = ask();
+        self.drained_at.set((queued == Some(0)).then_some(written_total));
+        queued
+    }
 }
 
 impl Drop for Connection {
@@ -200,6 +224,7 @@ impl Connection {
             bytes_in: 0,
             bytes_out: 0,
             written_total: 0,
+            send_queue: SendQueueProbe::default(),
         }
     }
 
@@ -375,8 +400,18 @@ impl Connection {
         Ok(())
     }
 
+    fn queued_bytes(&self) -> Option<usize> {
+        self.send_queue.queued(self.written_total, || self.pipe.send_queue())
+    }
+
     pub fn acknowledged_bytes(&self) -> Option<u64> {
-        self.pipe.send_queue().map(|queued| self.written_total.saturating_sub(queued as u64))
+        self.queued_bytes().map(|queued| self.written_total.saturating_sub(queued as u64))
+    }
+
+    /// `acknowledged_bytes` and `outbound_backlog` from one look at the send queue.
+    pub fn send_progress(&self) -> Option<(u64, usize)> {
+        let unsent = self.write_buffer.len() - self.write_offset;
+        self.queued_bytes().map(|queued| (self.written_total.saturating_sub(queued as u64), unsent + queued))
     }
 
     /// Bytes the engine holds for this connection that the kernel has not taken yet.
@@ -386,7 +421,7 @@ impl Connection {
 
     pub fn outbound_backlog(&self) -> Option<usize> {
         let unsent = self.write_buffer.len() - self.write_offset;
-        self.pipe.send_queue().map(|queued| unsent + queued)
+        self.queued_bytes().map(|queued| unsent + queued)
     }
 
     pub fn read_chunk(
@@ -542,6 +577,35 @@ pub(crate) fn kernel_send_queue(_socket: &mio::net::TcpStream) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel is asked until it reports an empty queue; after that, not again until something more
+    /// is written. A queue that is not empty, or a pipe that cannot tell (`None`), is asked every time.
+    #[test]
+    fn an_empty_send_queue_is_not_asked_again_until_the_next_write() {
+        let probe = SendQueueProbe::default();
+        let asked = std::cell::Cell::new(0);
+        let ask = |answer: Option<usize>| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                answer
+            }
+        };
+        assert_eq!(probe.queued(100, ask(Some(40))), Some(40));
+        assert_eq!(probe.queued(100, ask(Some(40))), Some(40));
+        assert_eq!(asked.get(), 2);
+        assert_eq!(probe.queued(100, ask(Some(0))), Some(0));
+        assert_eq!(asked.get(), 3);
+        for _ in 0..5 {
+            assert_eq!(probe.queued(100, ask(Some(7))), Some(0), "nothing written since the queue drained");
+        }
+        assert_eq!(asked.get(), 3);
+        assert_eq!(probe.queued(130, ask(Some(30))), Some(30), "a write makes it ask again");
+        assert_eq!(asked.get(), 4);
+        assert_eq!(probe.queued(130, ask(None)), None);
+        assert_eq!(probe.queued(130, ask(None)), None);
+        assert_eq!(asked.get(), 6);
+    }
 
     #[test]
     fn a_never_empty_write_buffer_stays_bounded() {
