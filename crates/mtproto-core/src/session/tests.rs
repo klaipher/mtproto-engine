@@ -494,6 +494,55 @@ fn a_small_backlog_is_sampled_when_the_probe_is_due_not_on_a_timer_of_its_own() 
     assert!(deadline <= h.now.mono + BACKLOG_SAMPLE_INTERVAL + 0.01, "a larger backlog is sampled as it drains");
 }
 
+/// On a turn its thread is awake for anyway, a session sends what it would soon wake the thread up for on
+/// its own: its ping, once one may go and it is due within the last quarter of its interval, and its
+/// acknowledgements, once their flush is due within a quarter of `ACK_DELAY`. Before that, and while
+/// queries wait to go (they leave within `QUERY_DELAY` and take a ping along), it holds still.
+#[test]
+fn what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for() {
+    let is_ping = |packet: &DecodedPacket| {
+        packet
+            .messages
+            .iter()
+            .any(|message| message.constructor() == ids::PING_DELAY_DISCONNECT || message.constructor() == ids::PING)
+    };
+    let mut h = Harness::new();
+    for packet in h.flush_all() {
+        h.answer_pings(&packet);
+    }
+    h.events();
+    let sent = h.session.last_ping_at.expect("the connection's first ping");
+    let due = h.session.ping_due_at().expect("a ping is due later");
+    assert!(!h.session.sends_early(h.now));
+    h.advance(due - (due - sent) * EARLY_SEND_SHARE - 0.5 - h.now.mono);
+    assert!(!h.session.sends_early(h.now), "not before the last quarter of the interval");
+    h.advance(1.0);
+    assert!(h.now.mono < due);
+    assert!(h.session.sends_early(h.now));
+    h.session.send_early(h.now);
+    let early = h.flush_all();
+    assert!(early.iter().any(is_ping), "the ping went out {:.1} s early", due - h.now.mono);
+    assert!(!h.session.sends_early(h.now));
+    for packet in &early {
+        h.answer_pings(packet);
+    }
+
+    h.deliver(vec![Outgoing::Content(query_body(77))]).unwrap();
+    h.events();
+    assert!(!h.session.sends_early(h.now), "the acknowledgement is due in {ACK_DELAY} s");
+    h.advance(ACK_DELAY * (1.0 - EARLY_SEND_SHARE) + 0.5);
+    assert!(h.session.sends_early(h.now));
+    h.session.send_early(h.now);
+    let acks = h.flush_all();
+    assert!(acks.iter().any(|packet| packet.messages.iter().any(|message| message.constructor() == ids::MSGS_ACK)));
+    assert!(!h.session.sends_early(h.now));
+
+    h.deliver(vec![Outgoing::Content(query_body(78))]).unwrap();
+    h.advance(ACK_DELAY * (1.0 - EARLY_SEND_SHARE) + 0.5);
+    h.session.send(QueryId(9), query_body(9), QueryOptions::default(), h.now);
+    assert!(!h.session.sends_early(h.now), "a query waits to go: it takes everything along within QUERY_DELAY");
+}
+
 #[test]
 fn draining_backlog_is_progress_and_never_trips_the_probe() {
     let mut h = Harness::new();

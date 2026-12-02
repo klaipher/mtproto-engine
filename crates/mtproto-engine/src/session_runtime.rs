@@ -2543,6 +2543,15 @@ impl SessionRuntime {
             }
         }
 
+        if let (Some(rpc), Some(connection)) = (&mut self.rpc, &self.connection)
+            && connection.is_established()
+            && self.handshake.is_none()
+            && self.suspect_since.is_none()
+            && rpc.session_mut().sends_early(now)
+        {
+            // The thread is awake anyway: a ping or acknowledgements due soon go now, not on a wake-up of their own.
+            rpc.session_mut().send_early(now);
+        }
         self.flush_output(registry, now, callbacks, rng);
         if let (Some(rpc), Some(connection)) = (&mut self.rpc, &self.connection)
             && connection.is_established()

@@ -52,6 +52,10 @@ pub const IMMEDIATE_ACK_SIZE: usize = 16 * 1024;
 /// request for a download's next part: on a starved uplink a packet of its own costs as much as the
 /// request, and the server keeps unacknowledged answers far longer than this.
 pub const LARGE_ANSWER_ACK_DELAY: f64 = 1.0;
+/// On a turn its thread is awake for anyway, a session sends its ping once it is due within this share of
+/// its interval (and may go), and its acknowledgements once their flush is due within this share of
+/// `ACK_DELAY` (`Session::sends_early`), so that sessions sharing a thread wake it together.
+pub const EARLY_SEND_SHARE: f64 = 0.25;
 pub const PROBE_TIMEOUT_MIN: f64 = 1.0;
 pub const PROBE_TIMEOUT_MAX: f64 = 8.0;
 pub const PROBE_TIMEOUT_INITIAL: f64 = 4.0;
@@ -2011,6 +2015,38 @@ impl Session {
         if !self.to_ack.is_empty() {
             self.send_before(now.mono);
         }
+    }
+
+    /// On a turn its thread is awake for anyway: whether the session would soon wake the thread up just to
+    /// send something it may send now. That is its ping, once one may go (`may_ping`) and it is due within
+    /// the last `EARLY_SEND_SHARE` of its interval, or its acknowledgements, once their flush is due within
+    /// that share of `ACK_DELAY`. Sent now, sessions sharing a thread (several accounts' main sessions,
+    /// workers after a download) wake it, and the radio, together instead of each on its own, and a ping
+    /// only ever goes earlier than due, never later. Never with queries waiting to go (they leave within
+    /// `QUERY_DELAY` and take a ping along), during a drain, over HTTP, or when a send is due anyway.
+    pub fn sends_early(&mut self, now: Now) -> bool {
+        if !self.connected
+            || self.http
+            || self.drain_reset_at.is_some()
+            || self.force_send_at.is_some_and(|at| at <= now.mono)
+            || self.has_queries_to_send()
+            || !self.salts.has_valid_salt(self.server_time(now))
+        {
+            return false;
+        }
+        let ping = self.may_ping(now)
+            && self
+                .last_ping_at
+                .zip(self.ping_due_at())
+                .is_some_and(|(sent, due)| due - now.mono <= (due - sent) * EARLY_SEND_SHARE);
+        let acks = !self.to_ack.is_empty()
+            && self.force_send_at.is_some_and(|at| at - now.mono <= ACK_DELAY * EARLY_SEND_SHARE);
+        ping || acks
+    }
+
+    /// Sends what `sends_early` found due soon with the next flush.
+    pub fn send_early(&mut self, now: Now) {
+        self.send_before(now.mono);
     }
 
     pub fn progress_target(&self, head: &[u8]) -> Option<QueryId> {
