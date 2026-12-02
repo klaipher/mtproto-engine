@@ -434,7 +434,7 @@ fn silent_connection_is_cut_by_the_probe_long_before_the_read_timeout() {
     assert!((PROBE_TIMEOUT_MIN..=PROBE_TIMEOUT_MAX).contains(&timeout));
     assert!(timeout < h.session.read_disconnect_delay());
     let deadline = h.session.poll_timeout(h.now).unwrap();
-    assert!(deadline <= h.now.mono + BACKLOG_SAMPLE_INTERVAL + 0.01, "backlog is sampled while the ping is unanswered");
+    assert!(deadline > h.now.mono + BACKLOG_SAMPLE_INTERVAL, "a drained backlog has nothing left to show");
     let mut elapsed = 0.0;
     let outcome = loop {
         h.advance(0.1);
@@ -447,6 +447,51 @@ fn silent_connection_is_cut_by_the_probe_long_before_the_read_timeout() {
     };
     assert_eq!(outcome, SessionError::ProbeTimeout);
     assert!(h.now.mono - since <= timeout + 0.25, "cut {:.2} s after the ping", h.now.mono - since);
+}
+
+/// A backlog too small to drain a little at a time (a ping and its acks leave the kernel at once, when the
+/// peer's TCP ACK comes back with the pong) is not sampled on a timer of its own: on a link with a 300 ms
+/// round trip that cost a wake-up or two per ping. The turn the probe's deadline wakes the thread for
+/// samples it before the probe acts, so a path that still holds the bytes is cut on time and one that
+/// took them is not. A larger backlog, which may drain a little at a time (an upload), is still sampled.
+#[test]
+fn a_small_backlog_is_sampled_when_the_probe_is_due_not_on_a_timer_of_its_own() {
+    let mut h = Harness::new();
+    let since = busy_with_unanswered_ping(&mut h);
+    let timeout = h.session.probe_timeout();
+    h.session.note_outbound_backlog(Some(300), h.now);
+    let first = h.session.poll_timeout(h.now).unwrap();
+    assert!(first > h.now.mono + BACKLOG_SAMPLE_INTERVAL, "no wake-up just to sample 300 bytes");
+    let mut turns = 0;
+    let outcome = loop {
+        turns += 1;
+        assert!(turns < 1000, "the session asks to be woken at {:.3} again and again", h.now.mono - since);
+        let at = h.session.poll_timeout(h.now).unwrap();
+        h.advance((at - h.now.mono).max(0.001));
+        h.session.note_outbound_backlog(Some(300), h.now);
+        match h.session.handle_timeout(h.now) {
+            Ok(()) => assert!(h.now.mono - since < 10.0),
+            Err(error) => break error,
+        }
+        while h.session.poll_transmit(h.now, &mut h.rng).is_some() {}
+    };
+    assert!(turns < 10, "woken {turns} times before the cut");
+    assert_eq!(outcome, SessionError::ProbeTimeout, "the bytes never left: a dead path");
+    assert!(h.now.mono - since <= timeout + 0.25, "cut {:.2} s after the ping", h.now.mono - since);
+
+    let mut h = Harness::new();
+    busy_with_unanswered_ping(&mut h);
+    h.session.note_outbound_backlog(Some(300), h.now);
+    let first = h.session.poll_timeout(h.now).unwrap();
+    h.advance(first - h.now.mono);
+    h.session.note_outbound_backlog(Some(0), h.now);
+    assert_eq!(h.session.handle_timeout(h.now), Ok(()), "the bytes left since the last sample: the path is alive");
+
+    let mut h = Harness::new();
+    busy_with_unanswered_ping(&mut h);
+    h.session.note_outbound_backlog(Some(BACKLOG_SAMPLE_MIN_BYTES), h.now);
+    let deadline = h.session.poll_timeout(h.now).unwrap();
+    assert!(deadline <= h.now.mono + BACKLOG_SAMPLE_INTERVAL + 0.01, "a larger backlog is sampled as it drains");
 }
 
 #[test]

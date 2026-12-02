@@ -57,6 +57,12 @@ pub const PROBE_TIMEOUT_MAX: f64 = 8.0;
 pub const PROBE_TIMEOUT_INITIAL: f64 = 4.0;
 pub const PROBE_BACKOFF_MAX: f64 = 4.0;
 pub const BACKLOG_SAMPLE_INTERVAL: f64 = 0.25;
+/// The kernel send queue is sampled every `BACKLOG_SAMPLE_INTERVAL` while a ping waits for its pong only
+/// when it held this much at the last sample and had not drained yet in this wait: a larger backlog may
+/// drain a little at a time (an upload). A smaller one (a ping and its acks) leaves in one round trip, so
+/// periodic samples only woke the thread a few times per ping on a slow link; the turn the probe's own
+/// deadline wakes the thread for samples it before the probe acts (`SessionRuntime::drive`).
+pub const BACKLOG_SAMPLE_MIN_BYTES: usize = 16 * 1024;
 pub const DROPPED_ANSWER_LIMIT: usize = 8 * 1024 * 1024;
 pub const DROPPED_ANSWER_WINDOW: f64 = 10.0;
 pub const RESPONSE_UNPACK_FAILED: &str = "RESPONSE_UNPACK_FAILED";
@@ -3086,9 +3092,10 @@ impl Session {
             deadline = deadline.min(due);
         }
         if let Some(at) = self.probe_deadline() {
-            deadline = deadline
-                .min((at + 0.002).max(self.probe_held_until(now)))
-                .min(self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL);
+            deadline = deadline.min((at + 0.002).max(self.probe_held_until(now)));
+            if !self.probe_drained && self.outbound_backlog.is_some_and(|backlog| backlog >= BACKLOG_SAMPLE_MIN_BYTES) {
+                deadline = deadline.min(self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL);
+            }
         }
         for (request_id, request) in &self.service_requests {
             if self.ask_in_flight(*request_id) {
