@@ -73,11 +73,16 @@ rust_static_library(
 
 # Same module name as the macOS MTProtoEngineFFI.xcframework, so the Swift wrapper's
 # `import MTProtoEngineFFI` compiles unchanged on both platforms.
+#
+# libz: gzip_packed goes through the system zlib (flate2's `zlib` feature). libz-sys has no build
+# script under Bazel (MODULE.bazel annotation), so the archive only references inflate/deflate and
+# this is what links them, against the SDK's libz.tbd.
 objc_library(
     name = "MTProtoEngineFFI",
     module_name = "MTProtoEngineFFI",
     enable_modules = True,
     hdrs = ["crates/mtproto-ffi/include/mtproto_engine.h"],
+    sdk_dylibs = ["libz"],
     deps = [":mtproto_engine_ffi_archive"],
     visibility = ["//visibility:public"],
 )

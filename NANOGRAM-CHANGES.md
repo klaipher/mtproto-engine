@@ -28,3 +28,27 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
 - Sync: `cargo test --workspace` (feature unification turns `bench-stats` on through `mtproto-bench`, so
   `tests/bench_stats.rs` runs); keep the two `packet_sent()` calls in `flush_output` and the `record_poll` block in
   `Worker::run` when upstream changes them; `bench/nanogram-perf.sh --aa --parts cpu --rounds 1` still runs.
+
+### gzip_packed through the system zlib, unpacked in one call
+- What: `flate2` uses its `zlib` feature (the system libz; Apple's on iOS and macOS) instead of `rust_backend`
+  (miniz_oxide). `tl::mtproto::gunzip` parses the gzip header itself (as flate2's `GzDecoder` does), inflates the
+  first member with one `Decompress::decompress_vec(.., Finish)` into one allocation of the declared size plus 258
+  bytes, then checks CRC-32 and size; the zlib fallback is a `Decompress` loop that grows to one byte past the
+  limit. Same limits and budget charging as upstream.
+- Why: battery and latency: server answers (history, dialogs, differences, language packs) unpack with about half
+  the instructions and CPU time, and with about 67 KB less transient heap per answer (owner, 2026-12-02: enable every
+  Rust-core optimisation; numbers in CHANGELOG.md).
+- Where: `Cargo.toml` (workspace `flate2` features), `crates/mtproto-core/src/tl/mtproto.rs`
+  (`gzip_body_start`, `inflate_gzip`, `inflate_zlib`, `INFLATE_TAIL_ROOM`), `crates/mtproto-core/tests/gunzip_edges.rs`,
+  `BUILD` (`sdk_dylibs = ["libz"]`), `scripts/verify-ios-link.sh` (check 4), `Cargo.lock`, `Cargo.Bazel.lock`,
+  `fuzz/Cargo.lock`, `crates/mtproto-bench/src/{gzipbench,heap}.rs`, README "Building",
+  `docs/protocol-coverage.md` C06/C10. In the iOS repository: `MODULE.bazel` (flate2 spec, libz-sys
+  `gen_build_script = "off"`, miniz_oxide/adler2/simd-adler32 annotations gone), `third-party/nanogram-rust/Cargo.lock`.
+- Upstream: partly. The one-shot unpacker is backend-neutral and could go upstream as is; the system zlib is a
+  platform choice (it needs `-lz` wherever the static library is linked, and C code parses the decrypted answer, as
+  MtProtoKit's `MTGzip` already does).
+- Sync: if upstream changes `gunzip`/`gunzip_within`, keep the gzip path in one call and rerun
+  `cargo test -p mtproto-core --test gunzip_edges` (its `reference` is the streaming decoder); if flate2's header
+  rules change, update `gzip_body_start` with them. Repin Bazel only for the engine's crates
+  (`CARGO_BAZEL_REPIN=1 CARGO_BAZEL_REPIN_ONLY=mtproto_engine_crates`) and keep the libz-sys annotation;
+  `scripts/verify-ios-link.sh <unstripped binary>` must report "calls from flate2 to the system libz's inflate".
