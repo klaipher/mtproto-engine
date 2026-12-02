@@ -541,6 +541,23 @@ fn what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for() {
     h.advance(ACK_DELAY * (1.0 - EARLY_SEND_SHARE) + 0.5);
     h.session.send(QueryId(9), query_body(9), QueryOptions::default(), h.now);
     assert!(!h.session.sends_early(h.now), "a query waits to go: it takes everything along within QUERY_DELAY");
+    let query = h.flush_all().into_iter().find(|packet| query_tag_in(packet, 9)).expect("the query went out");
+    let query_msg_id = h.sent_query(&query, 9);
+
+    // Busy sessions keep their own pace: acks and pings ride with their traffic.
+    h.deliver(vec![Outgoing::Content(query_body(79))]).unwrap();
+    h.advance(ACK_DELAY * (1.0 - EARLY_SEND_SHARE) + 0.5);
+    assert!(!h.session.sends_early(h.now), "an answer is awaited: acks and the ping ride with the session's traffic");
+    h.deliver(vec![Outgoing::Content(rpc_result(query_msg_id, &[1, 2, 3, 4]))]).unwrap();
+    h.events();
+    assert!(
+        !h.session.sends_early(h.now),
+        "a session that read this turn keeps its own holds (a large answer's ack waits for the next request)"
+    );
+}
+
+fn query_tag_in(packet: &DecodedPacket, tag: u32) -> bool {
+    packet.messages.iter().any(|message| query_tag(&message.body) == Some(tag))
 }
 
 #[test]

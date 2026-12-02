@@ -2022,13 +2022,18 @@ impl Session {
     /// the last `EARLY_SEND_SHARE` of its interval, or its acknowledgements, once their flush is due within
     /// that share of `ACK_DELAY`. Sent now, sessions sharing a thread (several accounts' main sessions,
     /// workers after a download) wake it, and the radio, together instead of each on its own, and a ping
-    /// only ever goes earlier than due, never later. Never with queries waiting to go (they leave within
-    /// `QUERY_DELAY` and take a ping along), during a drain, over HTTP, or when a send is due anyway.
+    /// only ever goes earlier than due, never later. Only an idle session does it: one awaiting an answer or
+    /// reading in this very turn keeps its own pace (its acks and pings ride with its traffic, and a large
+    /// answer's acknowledgement waits for the next request, `LARGE_ANSWER_ACK_DELAY`). Never with queries
+    /// waiting to go (they leave within `QUERY_DELAY` and take a ping along), during a drain, over HTTP, or
+    /// when a send is due anyway.
     pub fn sends_early(&mut self, now: Now) -> bool {
         if !self.connected
             || self.http
             || self.drain_reset_at.is_some()
             || self.force_send_at.is_some_and(|at| at <= now.mono)
+            || self.last_read_at >= now.mono
+            || self.is_awaiting_responses()
             || self.has_queries_to_send()
             || !self.salts.has_valid_salt(self.server_time(now))
         {
