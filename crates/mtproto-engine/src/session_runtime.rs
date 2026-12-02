@@ -143,6 +143,9 @@ struct FrameWatch {
     started_at: f64,
 }
 
+/// The most events `pump_rpc_events` keeps room for between pumps (a full container of answers).
+const EVENT_SCRATCH_KEPT: usize = 256;
+
 pub struct SessionRuntime {
     pub handle: SessionHandle,
     setup: SessionSetup,
@@ -152,6 +155,8 @@ pub struct SessionRuntime {
     undelivered: Vec<RpcEvent>,
     /// The session's query trace while it is logged; kept for its capacity.
     trace_scratch: VecDeque<QueryTrace>,
+    /// The events of one `pump_rpc_events`; kept for its capacity.
+    event_scratch: Vec<RpcEvent>,
     /// Requests failed as `TEMP_KEY_ROTATED`, newest last: a call sent later with `invoke_after` one
     /// of them fails the same way, so that the host sends the chain again in its order.
     rotated: VecDeque<RequestId>,
@@ -247,6 +252,7 @@ impl SessionRuntime {
             queued: VecDeque::new(),
             undelivered: Vec::new(),
             trace_scratch: VecDeque::new(),
+            event_scratch: Vec::new(),
             rotated: VecDeque::new(),
             pending_plain: VecDeque::new(),
             handshake: None,
@@ -2274,9 +2280,12 @@ impl SessionRuntime {
     pub(crate) fn pump_rpc_events(&mut self, now: Now, registry: &Registry, callbacks: &Arc<dyn EngineCallbacks>) {
         self.log_query_trace(callbacks);
         let mut reset_connection = false;
-        let mut events = std::mem::take(&mut self.undelivered);
-        events.extend(self.rpc.as_mut().map(RpcClient::drain_events).unwrap_or_default());
-        for event in events {
+        let mut events = std::mem::take(&mut self.event_scratch);
+        events.append(&mut self.undelivered);
+        if let Some(rpc) = self.rpc.as_mut() {
+            rpc.drain_events_into(&mut events);
+        }
+        for event in events.drain(..) {
             let current_key = self.rpc.as_ref().map(|rpc| rpc.session().auth_key_id());
             let refused = Self::refuses_temporary_key(&event);
             if matches!(event, RpcEvent::Completed { .. }) {
@@ -2344,6 +2353,9 @@ impl SessionRuntime {
                 }
                 callbacks.on_event(self.handle, EngineEvent::Rpc(event));
             }
+        }
+        if events.capacity() <= EVENT_SCRATCH_KEPT {
+            self.event_scratch = events;
         }
         if reset_connection && self.has_link() {
             self.close_connection(registry, now, false);

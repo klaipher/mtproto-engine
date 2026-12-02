@@ -1276,6 +1276,11 @@ impl RpcClient {
     pub fn drain_events(&mut self) -> Vec<RpcEvent> {
         self.events.drain(..).collect()
     }
+
+    /// `drain_events` appended to `out`, so a caller that keeps `out` does not allocate per pump.
+    pub fn drain_events_into(&mut self, out: &mut Vec<RpcEvent>) {
+        out.extend(self.events.drain(..));
+    }
 }
 
 fn is_server_error(code: i32) -> bool {

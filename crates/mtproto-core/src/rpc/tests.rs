@@ -326,6 +326,35 @@ fn without_updates_wraps_outside_layer() {
     assert_eq!(h.flush_calls()[0].1, vec![ids::INVOKE_WITHOUT_UPDATES, ids::INVOKE_WITH_LAYER, INIT_CONNECTION]);
 }
 
+/// `drain_events_into` appends exactly what `drain_events` returns, in the same order, after what the
+/// buffer already holds, and leaves the client with nothing to drain.
+#[test]
+fn drain_events_into_appends_what_drain_events_returns() {
+    let run = |into: bool| {
+        let mut h = Harness::new(SessionRole::Main, Some("h1"));
+        for tag in 1..=3 {
+            h.send(tag, RequestFlags::default());
+        }
+        let calls = h.flush_calls();
+        let answers = calls.iter().rev().map(|call| Outgoing::Content(rpc_result(call.0, &[7, 0, 0, 0]))).collect();
+        h.reply(answers);
+        if into {
+            let mut out = vec![RpcEvent::TemporaryKeyBound];
+            h.client.drain_events_into(&mut out);
+            let mut again = Vec::new();
+            h.client.drain_events_into(&mut again);
+            assert!(again.is_empty());
+            assert_eq!(out.remove(0), RpcEvent::TemporaryKeyBound);
+            out
+        } else {
+            h.events()
+        }
+    };
+    let drained = run(false);
+    assert_eq!(drained.iter().filter(|event| matches!(event, RpcEvent::Completed { .. })).count(), 3, "{drained:?}");
+    assert_eq!(run(true), drained);
+}
+
 #[test]
 fn flood_wait_is_waited_out_and_reported() {
     let mut h = Harness::new(SessionRole::Main, Some("h1"));
