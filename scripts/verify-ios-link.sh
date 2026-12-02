@@ -3,7 +3,10 @@
 # three properties the Bazel build of the Rust MTProto engine must keep. None of them is a build
 # error when lost: the crates silently fall back to software crypto (~15x slower), or std is
 # duplicated.
-#   1. one copy of the Rust standard library (core, alloc, std), shared by every Rust library;
+#   1. one copy of the Rust standard library (core, alloc, std), shared by every Rust library:
+#      one crate hash each, and no non-generic std function defined twice (separately LTO-ed
+#      archives each carry an internalized std under the same hashes, so only the second test sees
+#      them; Nanogram links one archive, //third-party/nanogram-rust:nanogram_rust_archive);
 #   2. ARMv8 AES instructions in the engine's own AES code (`--cfg aes_armv8` on the `aes` crate);
 #   3. ARMv8 SHA-256 instructions in the `sha2` crate's compression (feature `asm`).
 # 2 and 3 look at instructions, not symbol names: at -Copt-level=3 the backends' `target_feature`
@@ -32,6 +35,18 @@ for crate in 4core 5alloc 3std; do
         status=1
     fi
 done
+# Non-generic std functions (v0 `_RNv` paths, not trait-method shims) defined more than once. Without
+# LTO a few #[inline] ones are code-generated in each crate that calls them (3 measured with five
+# archives, 2026-12-02); every separately LTO-ed archive adds its own copy of the rest (100 measured
+# with five fat-LTO archives, 99 with three). One fat-LTO archive: 0.
+dups=$(nm "$BIN" | awk '($2 == "t" || $2 == "T") && $3 ~ /^__RNv/ && $3 !~ /^__RNvY/ && $3 ~ /_3std/ { print $3 }' \
+    | sort | uniq -d | wc -l | tr -d ' ')
+if [ "$dups" -le 10 ]; then
+    echo "ok: $dups std functions defined more than once"
+else
+    echo "FAIL: $dups std functions defined more than once (separately LTO-ed Rust archives?)"
+    status=1
+fi
 # "<count> <instruction> <function>" for every AES / SHA-256 instruction, attributed to the function
 # label that precedes it in the disassembly.
 otool -arch arm64 -tV "$BIN" | awk '
