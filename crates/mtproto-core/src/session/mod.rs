@@ -52,6 +52,13 @@ pub const IMMEDIATE_ACK_SIZE: usize = 16 * 1024;
 /// request for a download's next part: on a starved uplink a packet of its own costs as much as the
 /// request, and the server keeps unacknowledged answers far longer than this.
 pub const LARGE_ANSWER_ACK_DELAY: f64 = 1.0;
+/// The online main session with no answer awaited (no query, state or re-send request out) pings this often instead
+/// of every round trip, so that an idle foreground connection lets the cellular radio sleep between pings. Android's
+/// tgnet pings every 19 s, tdesktop every 45 s; tdlib every round trip (2 s or more) while online.
+pub const ONLINE_IDLE_PING_INTERVAL: f64 = 15.0;
+/// How long the idle online main session waits for a packet before it gives up on a silent connection. The server is
+/// given 2 s more with each ping (35 s, as tgnet's `ping_delay_disconnect`), more than twice the interval to the next.
+pub const ONLINE_IDLE_PING_DISCONNECT_DELAY: f64 = 33.0;
 pub const PROBE_TIMEOUT_MIN: f64 = 1.0;
 pub const PROBE_TIMEOUT_MAX: f64 = 8.0;
 pub const PROBE_TIMEOUT_INITIAL: f64 = 4.0;
@@ -1381,8 +1388,18 @@ impl Session {
         (self.rtt * 1.5 + 1.0).max(2.0)
     }
 
+    /// Round-trip-grade liveness (tdlib's online timing) while an answer is awaited: someone waits for it, so a
+    /// dead connection is noticed in a few round trips. With nothing awaited only the online main session keeps
+    /// a cadence of its own (`idles_online`); every other session idles on the offline cadence, online or not, as
+    /// tdlib's `connection_online` does for a session that is not the primary one.
     fn uses_fast_liveness(&self) -> bool {
-        self.online || self.was_busy
+        self.was_busy
+    }
+
+    /// The online main session with nothing awaited: a ping every `ONLINE_IDLE_PING_INTERVAL` instead of every
+    /// round trip, so the cellular radio can sleep between pings while the app is open and idle.
+    fn idles_online(&self) -> bool {
+        self.online && self.config.is_main && !self.was_busy
     }
 
     pub fn read_disconnect_delay(&self) -> f64 {
@@ -1390,15 +1407,43 @@ impl Session {
     }
 
     pub fn ping_disconnect_delay(&self) -> f64 {
-        if self.online && self.config.is_main { self.rtt_estimate() * 2.5 } else { 135.0 + self.random_delay }
+        if self.online && self.config.is_main {
+            let round_trips = self.rtt_estimate() * 2.5;
+            if self.uses_fast_liveness() { round_trips } else { round_trips.max(ONLINE_IDLE_PING_DISCONNECT_DELAY) }
+        } else {
+            135.0 + self.random_delay
+        }
+    }
+
+    /// The disconnect delay a ping gives the server, before the 2 s added on the wire. The online main session
+    /// gives it the idle delay also while an answer is awaited (its own checks stay at the round trip), so that
+    /// when the answers are in it goes back to the idle cadence without a ping just to lengthen the server's delay.
+    fn server_disconnect_delay(&self) -> f64 {
+        if self.online && self.config.is_main {
+            self.ping_disconnect_delay().max(ONLINE_IDLE_PING_DISCONNECT_DELAY)
+        } else {
+            self.ping_disconnect_delay()
+        }
     }
 
     fn ping_may_delay(&self) -> f64 {
-        if self.uses_fast_liveness() { self.rtt_estimate() * 0.5 } else { 30.0 + self.random_delay }
+        if self.uses_fast_liveness() {
+            self.rtt_estimate() * 0.5
+        } else if self.idles_online() {
+            (self.rtt_estimate() * 0.5).max(ONLINE_IDLE_PING_INTERVAL / 2.0)
+        } else {
+            30.0 + self.random_delay
+        }
     }
 
     fn ping_must_delay(&self) -> f64 {
-        let delay = if self.uses_fast_liveness() { self.rtt_estimate() } else { 60.0 + self.random_delay };
+        let delay = if self.uses_fast_liveness() {
+            self.rtt_estimate()
+        } else if self.idles_online() {
+            self.rtt_estimate().max(ONLINE_IDLE_PING_INTERVAL)
+        } else {
+            60.0 + self.random_delay
+        };
         self.keepalive_cap.map_or(delay, |cap| delay.min(cap))
     }
 
@@ -2980,8 +3025,9 @@ impl Session {
                 || at + self.server_ping_interval() / 2.0 < now.mono)
     }
 
-    /// Answers arriving stand in for pings, except on the online main session: its disconnect delay
-    /// is a few round trips, too short to leave room for a queue that builds up between two pings.
+    /// Answers arriving stand in for pings, except on the online main session, which keeps its own cadence:
+    /// while an answer is awaited its disconnect delay is a few round trips, too short to leave room for a
+    /// queue that builds up between two pings, and while idle it pings only every `ONLINE_IDLE_PING_INTERVAL`.
     fn reads_excuse_pings(&self) -> bool {
         !(self.online && self.config.is_main)
     }
@@ -2989,7 +3035,7 @@ impl Session {
     /// Half the disconnect delay the server was given with the last ping, or the one the next ping
     /// would give if that is shorter.
     fn server_ping_interval(&self) -> f64 {
-        let given = (self.ping_disconnect_delay() + 2.0).min(self.last_ping_delay);
+        let given = (self.server_disconnect_delay() + 2.0).min(self.last_ping_delay);
         (given / 2.0).max(self.ping_must_delay().min(self.last_ping_delay / 2.0))
     }
 
@@ -3722,13 +3768,18 @@ impl Session {
             }
         }
 
+        if !query_messages.is_empty() {
+            // The queries make the session wait for answers: whether a ping rides along follows the round-trip-grade
+            // liveness that starts now, so the first query after idling takes one.
+            self.refresh_busy(now);
+        }
         let mut ping_msg_id = 0;
         if has_salt && self.may_ping(now) {
             let msg_id = self.next_msg_id(now, rng);
             let seq_no = self.next_seq_no(false);
             let mut writer = Writer::with_capacity(20);
             if self.config.use_ping_delay_disconnect {
-                let delay = (self.ping_disconnect_delay() + 2.0) as i32;
+                let delay = (self.server_disconnect_delay() + 2.0) as i32;
                 self.last_ping_delay = f64::from(delay);
                 tlm::write_ping_delay_disconnect(&mut writer, msg_id, delay);
             } else {

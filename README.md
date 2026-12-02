@@ -47,8 +47,9 @@ instead:
   and retransmissions the server refused with a `bad_msg_notification`, fall back to `msgs_state_req`.
 - **Salts**: `get_future_salts` keeps a rolling set; MtProtoKit never requests future salts and stalls
   roughly every 30 minutes on `bad_server_salt`.
-- **Liveness**: `ping_delay_disconnect` with tdlib's online/offline timing plus read timeouts, so dead
-  connections are detected even without traffic (MtProtoKit has no keepalive).
+- **Liveness**: `ping_delay_disconnect` with tdlib's round-trip timing while an answer is awaited, a
+  15 s cadence on the idle online main session and the offline timing otherwise, plus read timeouts, so
+  dead connections are detected even without traffic (MtProtoKit has no keepalive).
 - **Robust parsing**: unknown constructors are delivered as updates and never reset the session;
   server `msg_resend_req`, `msgs_all_info`, `msgs_state_req` are handled.
 - **HTTP**: `TransportPreference::Http` speaks MTProto over HTTP/1.1 keep-alive (port 80, or each address's
@@ -158,8 +159,8 @@ of a scenario use the same link seed for every engine.
 
 - `--suite weak` is the raw form of the TelegramCore weak suite below: its twelve links, each with
   steady calls, calls during a download, an upload in three parallel parts and calls during it.
-- `--online` marks the user online, as an app in the foreground does: the main session keeps its
-  short, round-trip-based keepalive (and tdlib its foreground timers).
+- `--online` marks the user online, as an app in the foreground does: the main session pings every
+  round trip while an answer is awaited and every 15 s while idle (and tdlib keeps its foreground timers).
 - `--tdlib` adds tdlib's own `Session` stack, built with `bench/tdlib-client/build.sh <tdlib source>
   <tdlib CMake build with target tdcore> <OpenSSL prefix> <output>`. Its connector follows tdlib's
   `ConnectionCreator::client_loop` for one address; it has no real-server mode.
@@ -212,8 +213,8 @@ and while uploading (`rpc-during-upload`), downloads, and uploads through Telegr
 `multipartUpload` in its usual parts and in 256 KB parts (`large-parts`, most of a minute each on
 the slowest links), and two such uploads at once (`shared-uplink`). The three kinds of calls also
 run with the user online (`rpc-online`, `rpc-under-load-online`, `rpc-during-upload-online`), as
-while the app is in front: the main session then pings every round trip and gives up on silence
-after a few. One more scenario,
+while the app is in front: the main session then pings every round trip while a call is out and gives
+up on silence after a few, and every 15 s in between. One more scenario,
 `nat/after-pauses`, makes a call and downloads a file every 45 s through a carrier NAT that forgets
 connections idle for 30 s (netsim `idle_timeout`), so each round starts on connections that died
 silently. Every uploaded 1 KB block names its
