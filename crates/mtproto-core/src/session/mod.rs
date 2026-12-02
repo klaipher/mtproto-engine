@@ -3668,7 +3668,7 @@ impl Session {
             && !self.handover
             && self.to_retransmit.iter().all(|id| self.is_gated(*id))
         {
-            let mut sent_now: HashMap<QueryId, i64> = HashMap::new();
+            let mut sent_now: IdMap<QueryId, i64> = IdMap::default();
             while let Some(&id) = self.pending.front() {
                 if query_messages.len() >= self.config.max_container_queries {
                     break;
