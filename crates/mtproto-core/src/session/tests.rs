@@ -482,10 +482,16 @@ fn a_small_backlog_is_sampled_when_the_probe_is_due_not_on_a_timer_of_its_own() 
     let mut h = Harness::new();
     busy_with_unanswered_ping(&mut h);
     h.session.note_outbound_backlog(Some(300), h.now);
+    let cut_at = h.session.probe_deadline().unwrap();
     let first = h.session.poll_timeout(h.now).unwrap();
     h.advance(first - h.now.mono);
     h.session.note_outbound_backlog(Some(0), h.now);
     assert_eq!(h.session.handle_timeout(h.now), Ok(()), "the bytes left since the last sample: the path is alive");
+    assert!(
+        (h.session.probe_deadline().unwrap() - cut_at - BACKLOG_SAMPLE_INTERVAL).abs() < 1e-9,
+        "a drain seen late is dated where the 0.25 s timer would have seen it first, not when it was seen: a server whose \
+         kernel takes the bytes and never answers is still cut a probe timeout after that"
+    );
 
     let mut h = Harness::new();
     busy_with_unanswered_ping(&mut h);

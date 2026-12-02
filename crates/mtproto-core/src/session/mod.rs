@@ -1259,6 +1259,10 @@ impl Session {
 
     pub fn note_outbound_backlog(&mut self, backlog: Option<usize>, now: Now) {
         let episode = self.unanswered_ping_since();
+        // A backlog under BACKLOG_SAMPLE_MIN_BYTES has no sampling timer, so a change may be seen late: it is
+        // dated where the 0.25 s timer would have seen it first, so the probe still cuts a path whose far end
+        // takes the bytes and never answers a probe timeout after that, not a timeout after the late sample.
+        let seen = now.mono.min(self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL);
         if episode != self.probe_episode {
             self.probe_episode = episode;
             self.probe_drained = backlog == Some(0);
@@ -1267,9 +1271,9 @@ impl Session {
             match (self.outbound_backlog, backlog) {
                 (_, Some(0)) => {
                     self.probe_drained = true;
-                    self.outbound_progress_at = now.mono;
+                    self.outbound_progress_at = seen;
                 }
-                (Some(previous), Some(current)) if current < previous => self.outbound_progress_at = now.mono,
+                (Some(previous), Some(current)) if current < previous => self.outbound_progress_at = seen,
                 (None, Some(_)) => self.outbound_progress_at = now.mono,
                 _ => {}
             }
