@@ -23,6 +23,14 @@ pub struct ClientArgs {
     pub transport: String,
     /// The engine makes and binds temporary keys itself.
     pub pfs: bool,
+    /// Engine reactor threads; 0 takes the engine's default (half the cores, 2 to 4: 3 on an iPhone).
+    pub worker_threads: usize,
+    /// Worker sessions as the iOS app sets them up: not kept connected, and disconnected after this
+    /// many idle seconds (`RustNetworkSession`: 60). 0 keeps them connected, as the bench always did.
+    pub worker_idle_disconnect: f64,
+    /// Report every request's send and completion time (needed for outage recovery metrics). Off
+    /// for million-call runs, where the list would be most of the client's memory and output.
+    pub request_log: bool,
 }
 
 impl Default for ClientArgs {
@@ -48,6 +56,9 @@ impl Default for ClientArgs {
             online: false,
             transport: "tcp".into(),
             pfs: false,
+            worker_threads: 0,
+            worker_idle_disconnect: 0.0,
+            request_log: true,
         }
     }
 }
@@ -79,6 +90,11 @@ impl ClientArgs {
                 "--online" => args.online = value() == "1",
                 "--transport" => args.transport = value(),
                 "--pfs" => args.pfs = value() == "1",
+                "--request-log" => args.request_log = value() == "1",
+                "--worker-threads" => args.worker_threads = value().parse().expect("worker threads"),
+                "--worker-idle-disconnect" => {
+                    args.worker_idle_disconnect = value().parse().expect("worker idle disconnect")
+                }
                 other => panic!("unknown argument {other}"),
             }
         }
@@ -137,6 +153,18 @@ impl ClientArgs {
         if self.transport != "tcp" {
             out.push("--transport".into());
             out.push(self.transport.clone());
+        }
+        if !self.request_log {
+            out.push("--request-log".into());
+            out.push("0".into());
+        }
+        if self.worker_threads > 0 {
+            out.push("--worker-threads".into());
+            out.push(self.worker_threads.to_string());
+        }
+        if self.worker_idle_disconnect > 0.0 {
+            out.push("--worker-idle-disconnect".into());
+            out.push(self.worker_idle_disconnect.to_string());
         }
         out
     }

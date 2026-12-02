@@ -49,3 +49,17 @@ future_incompatible = { level = "deny", priority = -1 }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# What the iOS App Store / TestFlight build compiles the engine with (Make.py release args:
+# rules_rust `lto=fat` adds -Clto=fat to every rust_static_library; BUILD: opt-level 3,
+# codegen-units 1, panic abort; .bazelrc: -Ctarget-cpu=apple-a12, passed by bench/nanogram-perf.sh
+# through RUSTFLAGS together with --cfg aes_armv8). Used by bench/nanogram-perf.sh so every
+# performance track measures the same code generation.
+[profile.nanogram-ios]
+inherits = "release"
+lto = "fat"
+
+# The same without LTO: what the BUILD comment intends and what Bazel's non-release configurations build.
+[profile.nanogram-ios-nolto]
+inherits = "release"
+lto = false

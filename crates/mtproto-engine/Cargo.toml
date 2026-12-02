@@ -14,6 +14,9 @@ libc = "=0.2.189"
 [features]
 # Exposes internal parsers to the cargo-fuzz targets in fuzz/.
 fuzzing = []
+# Per-reactor-thread wake-up and packet counters (`Engine::worker_stats`) for mtproto-bench's
+# energy scenarios. Never on in an app build: Bazel's BUILD and the FFI crate leave it off.
+bench-stats = []
 
 [dev-dependencies]
 mtproto-core = { path = "../mtproto-core", features = ["test-support"] }

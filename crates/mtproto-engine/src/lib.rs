@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+#[cfg(feature = "bench-stats")]
+mod bench_stats;
 mod clock;
 mod connection;
 mod host_stream;
@@ -23,6 +25,8 @@ use mio::{Poll, Waker};
 pub use mtproto_core;
 use mtproto_core::rpc::{ApiEnvironment, RequestId, RpcRequest, SessionRole, Verification};
 
+#[cfg(feature = "bench-stats")]
+pub use bench_stats::WorkerStats;
 pub use clock::{monotonic_seconds, now, unix_seconds};
 pub use host_stream::{HOST_READ_WINDOW, HOST_WRITE_WINDOW, StreamHost, StreamId, StreamTarget};
 #[cfg(feature = "fuzzing")]
@@ -40,6 +44,8 @@ struct WorkerHandle {
     waker: Arc<Waker>,
     wake_pending: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(feature = "bench-stats")]
+    counters: Arc<bench_stats::Counters>,
 }
 
 impl WorkerHandle {
@@ -85,6 +91,8 @@ impl Engine {
             let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
             let wake_pending = Arc::new(AtomicBool::new(false));
             let (sender, receiver) = channel();
+            #[cfg(feature = "bench-stats")]
+            let counters = Arc::new(bench_stats::Counters::default());
             let worker = Worker::new(
                 poll,
                 receiver,
@@ -97,6 +105,8 @@ impl Engine {
             .sharing_uploads(uploads.clone())
             .sharing_route_hints(hints.clone())
             .sharing_host_streams(streams.clone(), Arc::new(host_stream::WorkerSignal::new(waker.clone())));
+            #[cfg(feature = "bench-stats")]
+            let worker = worker.counting(counters.clone());
             let thread = std::thread::Builder::new()
                 .name(if index == 0 { "mtproto-main".into() } else { format!("mtproto-worker-{index}") })
                 .stack_size(512 * 1024)
@@ -106,6 +116,8 @@ impl Engine {
                 waker,
                 wake_pending,
                 thread: Mutex::new(Some(thread)),
+                #[cfg(feature = "bench-stats")]
+                counters,
             });
         }
         Ok(Self { inner: Arc::new(inner) })
@@ -113,6 +125,13 @@ impl Engine {
 
     pub fn worker_count(&self) -> usize {
         self.inner.workers.len()
+    }
+
+    /// Each reactor thread's wake-up and packet counters since the engine started, thread 0 (the
+    /// main sessions') first.
+    #[cfg(feature = "bench-stats")]
+    pub fn worker_stats(&self) -> Vec<WorkerStats> {
+        self.inner.workers.iter().map(|worker| worker.counters.snapshot()).collect()
     }
 
     pub fn next_request_id(&self) -> RequestId {
