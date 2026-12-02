@@ -273,14 +273,24 @@ impl Connection {
 
     fn move_transport_output(&mut self) {
         if self.transport.has_outgoing() {
-            let data = self.transport.take_outgoing();
             self.compact_write_buffer();
             match &mut self.websocket {
                 Some(link) => {
+                    let data = self.transport.take_outgoing();
                     let state = &mut link.mask_state;
                     encode_ws_frames(&data, || WebSocketLink::next_mask(state), &mut self.write_buffer);
                 }
-                None => self.write_buffer.extend_from_slice(&data),
+                // Everything before was written: the transport's output becomes the write buffer
+                // without a copy (not while the buffer's spare room may still hold proxy credentials,
+                // which `flush` wipes).
+                None if self.write_buffer.is_empty() && !self.write_buffer_secret => {
+                    self.write_offset = 0;
+                    self.transport.swap_outgoing(&mut self.write_buffer);
+                }
+                None => {
+                    let data = self.transport.take_outgoing();
+                    self.write_buffer.extend_from_slice(&data);
+                }
             }
         }
     }
