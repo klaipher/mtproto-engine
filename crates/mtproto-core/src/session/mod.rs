@@ -10,8 +10,8 @@ pub use dedupe::{DuplicateCheck, DuplicateChecker};
 pub use salts::{SALT_SAFETY_MARGIN, SINGLE_SALT_LIFETIME, SaltState, ServerSalt};
 
 use crate::auth_key::AuthKey;
-use crate::id_hash::IdMap;
 use crate::crypto::{SecureRandom, Side, aes_ige_decrypt, message_key_v2};
+use crate::id_hash::IdMap;
 use crate::message::{
     MessageError, MessageHeader, PaddingPolicy, decrypt_message, encrypt_message, encrypt_message_v1, read_auth_key_id,
 };
@@ -4067,6 +4067,13 @@ impl Session {
     /// `MAX_QUERY_TRACE` entries are kept.
     pub fn take_trace(&mut self) -> VecDeque<QueryTrace> {
         std::mem::take(&mut self.trace)
+    }
+
+    /// `take_trace` into `out`, whose contents are dropped: the two buffers swap, so neither the
+    /// session nor the caller allocates again once both have grown.
+    pub fn take_trace_into(&mut self, out: &mut VecDeque<QueryTrace>) {
+        out.clear();
+        std::mem::swap(&mut self.trace, out);
     }
 
     fn push_trace(&mut self, entry: QueryTrace) {

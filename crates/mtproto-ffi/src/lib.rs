@@ -221,6 +221,7 @@ pub struct MTWebEndpoint {
 
 pub type MTEventCallback = Option<unsafe extern "C" fn(context: *mut c_void, session: u64, event: *const MTEvent)>;
 pub type MTLogCallback = Option<unsafe extern "C" fn(context: *mut c_void, level: i32, message: MTString)>;
+pub type MTLogFilterCallback = Option<unsafe extern "C" fn(context: *mut c_void, level: i32) -> u8>;
 
 pub struct MTEngine {
     engine: Engine,
@@ -236,7 +237,18 @@ struct Bridge {
     context: ContextPointer,
     on_event: MTEventCallback,
     on_log: MTLogCallback,
+    /// `mt_engine_set_log_filter`: which levels the host keeps. Set at most once.
+    log_filter: std::sync::OnceLock<unsafe extern "C" fn(context: *mut c_void, level: i32) -> u8>,
     closed: AtomicBool,
+}
+
+fn log_level_code(level: LogLevel) -> i32 {
+    match level {
+        LogLevel::Error => 0,
+        LogLevel::Warning => 1,
+        LogLevel::Info => 2,
+        LogLevel::Debug => 3,
+    }
 }
 
 const EMPTY_STRING: MTString = MTString { data: std::ptr::null(), length: 0 };
@@ -401,13 +413,17 @@ impl EngineCallbacks for Bridge {
             return;
         }
         if let Some(callback) = self.on_log {
-            let level = match level {
-                LogLevel::Error => 0,
-                LogLevel::Warning => 1,
-                LogLevel::Info => 2,
-                LogLevel::Debug => 3,
-            };
-            unsafe { callback(self.context.0, level, string_ref(message)) };
+            unsafe { callback(self.context.0, log_level_code(level), string_ref(message)) };
+        }
+    }
+
+    fn log_enabled(&self, level: LogLevel) -> bool {
+        if self.on_log.is_none() || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.log_filter.get() {
+            Some(filter) => (unsafe { filter(self.context.0, log_level_code(level)) }) != 0,
+            None => true,
         }
     }
 }
@@ -709,8 +725,13 @@ pub unsafe extern "C" fn mt_engine_create(
     if worker_threads > 0 {
         config.worker_threads = worker_threads as usize;
     }
-    let bridge =
-        Arc::new(Bridge { context: ContextPointer(context), on_event, on_log, closed: AtomicBool::new(false) });
+    let bridge = Arc::new(Bridge {
+        context: ContextPointer(context),
+        on_event,
+        on_log,
+        log_filter: std::sync::OnceLock::new(),
+        closed: AtomicBool::new(false),
+    });
     match Engine::new(config, bridge.clone()) {
         Ok(engine) => Box::into_raw(Box::new(MTEngine { engine, bridge })),
         Err(_) => std::ptr::null_mut(),
@@ -730,6 +751,20 @@ pub unsafe extern "C" fn mt_engine_destroy(pointer: *mut MTEngine) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_next_request_id(pointer: *mut MTEngine) -> u64 {
     unsafe { engine(pointer) }.map(|engine| engine.next_request_id().0).unwrap_or(0)
+}
+
+/// Which log levels the host keeps (`filter(context, level)` returns non-zero; levels as in `on_log`), so the engine does not
+/// format lines the host would drop: its per-call query trace is skipped when `filter` says no to `Info`.
+/// Called from worker threads, before each such batch of lines. Takes effect once; later calls and a null
+/// `filter` are ignored. Without it every line is formatted and passed to `on_log`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mt_engine_set_log_filter(pointer: *mut MTEngine, filter: MTLogFilterCallback) {
+    if pointer.is_null() {
+        return;
+    }
+    if let Some(filter) = filter {
+        let _ = unsafe { &*pointer }.bridge.log_filter.set(filter);
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -44,14 +44,12 @@ fn string(text: &str) -> MTString {
     MTString { data: text.as_ptr(), length: text.len() }
 }
 
-#[test]
-fn c_abi_end_to_end() {
-    let key = random_key(77);
-    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
-    let sink: &'static Sink = Box::leak(Box::default());
-    let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), None) };
-    assert!(!engine.is_null());
-    assert_eq!(mt_engine_abi_version(), 5);
+/// Calls `f` with the setup of a main session on `server` under `key`.
+fn with_setup<R>(
+    server: &TestServer,
+    key: &mtproto_engine::mtproto_core::auth_key::AuthKey,
+    f: impl FnOnce(&MTSessionSetup) -> R,
+) -> R {
     let host = server.address.ip().to_string();
     let address = MTAddress { host: string(&host), port: server.address.port(), secret: bytes(&[]) };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -108,7 +106,18 @@ fn c_abi_end_to_end() {
         pfs_make_permanent_key: 0,
         pfs_temporary_key: std::ptr::null(),
     };
-    let session = unsafe { mt_session_create(engine, &setup) };
+    f(&setup)
+}
+
+#[test]
+fn c_abi_end_to_end() {
+    let key = random_key(77);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let sink: &'static Sink = Box::leak(Box::default());
+    let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), None) };
+    assert!(!engine.is_null());
+    assert_eq!(mt_engine_abi_version(), 5);
+    let session = with_setup(&server, &key, |setup| unsafe { mt_session_create(engine, setup) });
     assert_ne!(session, 0);
     let mut expected = Vec::new();
     for tag in 1..=10u32 {
@@ -137,6 +146,86 @@ fn c_abi_end_to_end() {
     drop(events);
     unsafe { mt_session_destroy(engine, session) };
     unsafe { mt_engine_destroy(engine) };
+}
+
+#[derive(Default)]
+struct LogSink {
+    lines: Mutex<Vec<(i32, String)>>,
+    asked: Mutex<Vec<i32>>,
+    keeps_info: std::sync::atomic::AtomicBool,
+}
+
+unsafe extern "C" fn on_log(context: *mut c_void, level: i32, message: MTString) {
+    let sink = unsafe { &*(context as *const (Sink, LogSink)) };
+    let text =
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(message.data, message.length) }).into_owned();
+    sink.1.lines.lock().unwrap().push((level, text));
+}
+
+unsafe extern "C" fn log_filter(context: *mut c_void, level: i32) -> u8 {
+    let sink = unsafe { &*(context as *const (Sink, LogSink)) };
+    sink.1.asked.lock().unwrap().push(level);
+    u8::from(level <= 1 || sink.1.keeps_info.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+unsafe extern "C" fn on_event_pair(context: *mut c_void, session: u64, event: *const MTEvent) {
+    let pair = unsafe { &*(context as *const (Sink, LogSink)) };
+    unsafe { on_event(&pair.0 as *const Sink as *mut c_void, session, event) };
+}
+
+/// Runs five calls with `on_log` and, when `keeps_info` is `Some`, a log filter keeping (or not) info lines;
+/// returns the lines and the levels the filter was asked about.
+fn trace_with_filter(keeps_info: Option<bool>) -> (Vec<(i32, String)>, Vec<i32>) {
+    let key = random_key(78);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let pair: &'static (Sink, LogSink) = Box::leak(Box::default());
+    let context = pair as *const (Sink, LogSink) as *mut c_void;
+    let engine = unsafe { mt_engine_create(1, context, Some(on_event_pair), Some(on_log)) };
+    assert!(!engine.is_null());
+    if let Some(keeps_info) = keeps_info {
+        pair.1.keeps_info.store(keeps_info, std::sync::atomic::Ordering::Relaxed);
+        unsafe { mt_engine_set_log_filter(engine, Some(log_filter)) };
+        unsafe { mt_engine_set_log_filter(engine, None) };
+    }
+    let session = with_setup(&server, &key, |setup| unsafe { mt_session_create(engine, setup) });
+    for tag in 1..=5u32 {
+        let id = unsafe { mt_engine_next_request_id(engine) };
+        let body = call(tag, &[tag as u8; 3]);
+        let request = MTRequest { id, body: bytes(&body), flags: 0, expected_response_size: 0, invoke_after: 0 };
+        unsafe { mt_session_send(engine, session, &request) };
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut events = pair.0.events.lock().unwrap();
+    while events.iter().filter(|e| e.1 == 1).count() < 5 && Instant::now() < deadline {
+        events = pair.0.condvar.wait_timeout(events, Duration::from_millis(100)).unwrap().0;
+    }
+    assert_eq!(events.iter().filter(|e| e.1 == 1).count(), 5);
+    drop(events);
+    unsafe { mt_session_destroy(engine, session) };
+    unsafe { mt_engine_destroy(engine) };
+    let lines = pair.1.lines.lock().unwrap().clone();
+    let asked = pair.1.asked.lock().unwrap().clone();
+    (lines, asked)
+}
+
+fn is_trace(line: &str) -> bool {
+    line.contains("] msg #") || line.contains(" -> result (answer 0x")
+}
+
+/// `mt_engine_set_log_filter`: a host that drops info lines gets no query trace (the engine asks first);
+/// one that keeps them, or sets no filter, gets two info lines per call, as before.
+#[test]
+fn log_filter_decides_whether_the_query_trace_is_formatted() {
+    let (lines, asked) = trace_with_filter(Some(false));
+    assert!(asked.contains(&2), "{asked:?}");
+    assert!(!lines.iter().any(|(_, line)| is_trace(line)), "{lines:#?}");
+    for keeps_info in [Some(true), None] {
+        let (lines, _) = trace_with_filter(keeps_info);
+        let trace: Vec<_> = lines.iter().filter(|(_, line)| is_trace(line)).collect();
+        assert!(trace.len() >= 10, "two lines per call, {keeps_info:?}: {lines:#?}");
+        assert!(trace.iter().all(|(level, _)| *level == 2));
+    }
+    unsafe { mt_engine_set_log_filter(std::ptr::null_mut(), Some(log_filter)) };
 }
 
 #[test]

@@ -478,6 +478,13 @@ pub trait EngineCallbacks: Send + Sync + 'static {
     fn on_event(&self, session: SessionHandle, event: EngineEvent);
 
     fn on_log(&self, _level: LogLevel, _message: &str) {}
+
+    /// Whether the host keeps lines of `level`. The engine does not format its per-call query trace
+    /// (two `Info` lines per call: sent, answered) for a host that would drop it; every other line is
+    /// still passed to `on_log`. The default keeps everything.
+    fn log_enabled(&self, _level: LogLevel) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
