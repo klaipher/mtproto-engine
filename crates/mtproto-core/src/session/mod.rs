@@ -11,6 +11,7 @@ pub use salts::{SALT_SAFETY_MARGIN, SINGLE_SALT_LIFETIME, SaltState, ServerSalt}
 
 use crate::auth_key::AuthKey;
 use crate::crypto::{SecureRandom, Side, aes_ige_decrypt, message_key_v2};
+use crate::id_hash::IdMap;
 use crate::message::{
     MessageError, MessageHeader, PaddingPolicy, decrypt_message, encrypt_message, encrypt_message_v1, read_auth_key_id,
 };
@@ -480,15 +481,15 @@ pub struct Session {
     last_msg_id: i64,
     seq_no: i32,
 
-    queries: HashMap<QueryId, Query>,
+    queries: IdMap<QueryId, Query>,
     pending_queries: usize,
     unknown_queries: usize,
     pending: VecDeque<QueryId>,
-    by_msg_id: HashMap<i64, QueryId>,
+    by_msg_id: IdMap<i64, QueryId>,
     /// How many msg_ids each query went out under, kept across its answers and cancels until the
     /// caller takes it (`take_sends`): a query sent again after an error answer goes on counting.
-    sends: HashMap<QueryId, u32>,
-    containers: HashMap<i64, Vec<i64>>,
+    sends: IdMap<QueryId, u32>,
+    containers: IdMap<i64, Vec<i64>>,
     quick_acks: VecDeque<(u32, Vec<QueryId>, u64)>,
 
     to_ack: Vec<i64>,
@@ -498,7 +499,7 @@ pub struct Session {
     to_state_info_reply: Vec<(i64, Vec<u8>)>,
     to_pong: Vec<(i64, i64)>,
     to_retransmit: Vec<QueryId>,
-    service_requests: HashMap<i64, ServiceRequest>,
+    service_requests: IdMap<i64, ServiceRequest>,
     service_containers: VecDeque<(i64, Vec<i64>)>,
     future_salts_requests: VecDeque<i64>,
     awaited_answers: HashMap<i64, AwaitedAnswer>,
@@ -543,7 +544,7 @@ pub struct Session {
     last_ping_delay: f64,
     last_ping_msg_id: i64,
     last_ping_container_id: i64,
-    pending_pings: HashMap<i64, PendingPing>,
+    pending_pings: IdMap<i64, PendingPing>,
     outbound_backlog: Option<usize>,
     outbound_progress_at: f64,
     backlog_sampled_at: f64,
@@ -629,13 +630,13 @@ impl Session {
             time_synchronized: false,
             last_msg_id: 0,
             seq_no: 0,
-            queries: HashMap::new(),
+            queries: IdMap::default(),
             pending_queries: 0,
             unknown_queries: 0,
             pending: VecDeque::new(),
-            by_msg_id: HashMap::new(),
-            sends: HashMap::new(),
-            containers: HashMap::new(),
+            by_msg_id: IdMap::default(),
+            sends: IdMap::default(),
+            containers: IdMap::default(),
             quick_acks: VecDeque::new(),
             to_ack: Vec::new(),
             to_resend_answer: Vec::new(),
@@ -644,7 +645,7 @@ impl Session {
             to_state_info_reply: Vec::new(),
             to_pong: Vec::new(),
             to_retransmit: Vec::new(),
-            service_requests: HashMap::new(),
+            service_requests: IdMap::default(),
             service_containers: VecDeque::new(),
             future_salts_requests: VecDeque::new(),
             awaited_answers: HashMap::new(),
@@ -675,7 +676,7 @@ impl Session {
             last_ping_delay: f64::INFINITY,
             last_ping_msg_id: 0,
             last_ping_container_id: 0,
-            pending_pings: HashMap::new(),
+            pending_pings: IdMap::default(),
             outbound_backlog: None,
             outbound_progress_at: now.mono,
             backlog_sampled_at: now.mono,
@@ -3667,7 +3668,7 @@ impl Session {
             && !self.handover
             && self.to_retransmit.iter().all(|id| self.is_gated(*id))
         {
-            let mut sent_now: HashMap<QueryId, i64> = HashMap::new();
+            let mut sent_now: IdMap<QueryId, i64> = IdMap::default();
             while let Some(&id) = self.pending.front() {
                 if query_messages.len() >= self.config.max_container_queries {
                     break;
@@ -4066,6 +4067,13 @@ impl Session {
     /// `MAX_QUERY_TRACE` entries are kept.
     pub fn take_trace(&mut self) -> VecDeque<QueryTrace> {
         std::mem::take(&mut self.trace)
+    }
+
+    /// `take_trace` into `out`, whose contents are dropped: the two buffers swap, so neither the
+    /// session nor the caller allocates again once both have grown.
+    pub fn take_trace_into(&mut self, out: &mut VecDeque<QueryTrace>) {
+        out.clear();
+        std::mem::swap(&mut self.trace, out);
     }
 
     fn push_trace(&mut self, entry: QueryTrace) {

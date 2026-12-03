@@ -29,6 +29,15 @@ impl InputBuffer {
         self.data.extend_from_slice(bytes);
     }
 
+    /// Appends `bytes` and lets `transform` rewrite them in place (the obfuscation layer's AES-CTR),
+    /// without a staging copy.
+    pub fn extend_transformed(&mut self, bytes: &[u8], transform: impl FnOnce(&mut [u8])) {
+        let start = self.len();
+        self.extend(bytes);
+        let begin = self.start + start;
+        transform(&mut self.data[begin..]);
+    }
+
     pub fn consume(&mut self, count: usize) {
         assert!(count <= self.len(), "consume beyond buffer");
         self.start += count;
@@ -70,6 +79,21 @@ mod tests {
         assert_eq!(buffer.take(2), vec![2, 3]);
         assert_eq!(buffer.as_slice(), &[4, 5]);
         buffer.consume(2);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn extend_transformed_rewrites_only_the_new_bytes() {
+        let mut buffer = InputBuffer::new();
+        buffer.extend(&[1, 2, 3, 4, 5, 6]);
+        buffer.consume(4);
+        buffer.extend_transformed(&[10, 20, 30], |tail| {
+            assert_eq!(tail, &[10, 20, 30]);
+            tail.iter_mut().for_each(|byte| *byte += 1);
+        });
+        assert_eq!(buffer.as_slice(), &[5, 6, 11, 21, 31]);
+        buffer.consume(5);
+        buffer.extend_transformed(&[], |tail| assert!(tail.is_empty()));
         assert!(buffer.is_empty());
     }
 

@@ -38,6 +38,11 @@ impl EngineCallbacks for Forwarder {
             eprintln!("{message}");
         }
     }
+
+    /// Like the app with network logging off (its default): lines nobody prints are not formatted.
+    fn log_enabled(&self, _level: mtproto_engine::LogLevel) -> bool {
+        self.log
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

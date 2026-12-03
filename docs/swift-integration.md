@@ -272,6 +272,13 @@ and engine info/debug lines only when `MTLogEnabled()` (the network logging swit
 errors/warnings, pause/resume, 401s, key loss, proxy changes and verification go to the log and the
 short log. `Logger` itself drops everything when file and console logging are off.
 
+`RustEngineRuntime` installs `rustEngineLogFilter` with `mt_engine_set_log_filter` right after
+`mt_engine_create`: the same rule as `rustEngineLogCallback` (levels 0-1 always, the rest only while
+`MTLogEnabled()`), asked by the engine before it formats its per-call query trace (`msg #N …`,
+`#N … -> result …`, launch gate, salt and time corrections). With network logging off, the default,
+those lines are never formatted (Nanogram, 2026-12-02: 31% of the instructions of 1M small calls).
+The switch still applies live: the filter calls `MTLogEnabled()` each time.
+
 ## 9. Keys and tokens (MtProtoKit `handleMissingKey`, `mtprotokit.md` 3.7.2)
 
 | Condition (first match) | Action |
@@ -661,6 +668,10 @@ follow them too.
 - **Callbacks.**
   - `on_event` and `on_log` run on engine worker threads. Different sessions can call back
     concurrently; events of one session arrive in order.
+  - `mt_engine_set_log_filter(engine, filter)`: `filter(context, level)` returns non-zero for the
+    levels the host keeps; it runs on worker threads before the engine formats its query trace, which
+    it skips for a level the filter refuses (other lines still reach `on_log`). Set once after
+    create; later calls and NULL are ignored; without a filter every line is formatted.
   - `event`, and every `MTString` inside it or passed to `on_log`, is valid only until the callback returns.
   - Callbacks should copy what they need and return quickly. They may call `mt_session_*` functions, which only queue a command for the worker.
 - **Payloads.**

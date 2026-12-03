@@ -3,6 +3,7 @@
 pub mod auth_key;
 pub mod crypto;
 pub mod handshake;
+pub mod id_hash;
 pub mod message;
 pub mod msg_id;
 pub mod rpc;

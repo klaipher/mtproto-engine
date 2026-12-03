@@ -143,6 +143,9 @@ struct FrameWatch {
     started_at: f64,
 }
 
+/// The most events `pump_rpc_events` keeps room for between pumps (a full container of answers).
+const EVENT_SCRATCH_KEPT: usize = 256;
+
 pub struct SessionRuntime {
     pub handle: SessionHandle,
     setup: SessionSetup,
@@ -150,6 +153,10 @@ pub struct SessionRuntime {
     queued: VecDeque<PendingRequest>,
     /// Events a dropped client still held for the host, delivered with the next pump.
     undelivered: Vec<RpcEvent>,
+    /// The session's query trace while it is logged; kept for its capacity.
+    trace_scratch: VecDeque<QueryTrace>,
+    /// The events of one `pump_rpc_events`; kept for its capacity.
+    event_scratch: Vec<RpcEvent>,
     /// Requests failed as `TEMP_KEY_ROTATED`, newest last: a call sent later with `invoke_after` one
     /// of them fails the same way, so that the host sends the chain again in its order.
     rotated: VecDeque<RequestId>,
@@ -244,6 +251,8 @@ impl SessionRuntime {
             rpc: None,
             queued: VecDeque::new(),
             undelivered: Vec::new(),
+            trace_scratch: VecDeque::new(),
+            event_scratch: Vec::new(),
             rotated: VecDeque::new(),
             pending_plain: VecDeque::new(),
             handshake: None,
@@ -1898,8 +1907,7 @@ impl SessionRuntime {
         let Some(connection) = self.connection.as_mut().filter(|connection| connection.is_established()) else {
             return;
         };
-        let (Some(acknowledged), Some(backlog)) = (connection.acknowledged_bytes(), connection.outbound_backlog())
-        else {
+        let Some((acknowledged, backlog)) = connection.send_progress() else {
             self.kernel_moving_at = now.mono;
             return;
         };
@@ -2214,29 +2222,42 @@ impl SessionRuntime {
         }
     }
 
+    /// The session's query trace, one `Info` line per entry, each formatted once into one buffer with
+    /// the session prefix `log` adds; not formatted at all when the host drops `Info` lines (the app,
+    /// unless network logging is on): with many small calls this was a tenth of the reactor thread,
+    /// half of it the allocations of two `format!`s per line.
     fn log_query_trace(&mut self, callbacks: &Arc<dyn EngineCallbacks>) {
+        use std::fmt::Write as _;
         let Some(rpc) = &mut self.rpc else {
             return;
         };
-        let trace = rpc.session_mut().take_trace();
-        for entry in trace {
-            let line = match entry {
+        rpc.session_mut().take_trace_into(&mut self.trace_scratch);
+        if self.trace_scratch.is_empty() || !callbacks.log_enabled(LogLevel::Info) {
+            self.trace_scratch.clear();
+            return;
+        }
+        let mut line = String::with_capacity(128);
+        for entry in self.trace_scratch.drain(..) {
+            line.clear();
+            let _ = write!(line, "[MTProtoEngine#{} dc{}] ", self.handle.0, self.setup.datacenter_id);
+            let _ = match entry {
                 QueryTrace::Sent { id, msg_id, seq_no, container_id, previous_msg_id, again } => {
-                    let container = if container_id != 0 { format!(" in {container_id:#x}") } else { String::new() };
-                    let history = if again {
-                        " again".to_string()
+                    let _ = write!(line, "msg #{} msg_id={msg_id:#x} seq={seq_no}", id.0);
+                    if container_id != 0 {
+                        let _ = write!(line, " in {container_id:#x}");
+                    }
+                    if again {
+                        line.push_str(" again");
                     } else if previous_msg_id != 0 {
-                        format!(" (was {previous_msg_id:#x})")
-                    } else {
-                        String::new()
-                    };
-                    format!("msg #{} msg_id={msg_id:#x} seq={seq_no}{container}{history}", id.0)
+                        let _ = write!(line, " (was {previous_msg_id:#x})");
+                    }
+                    Ok(())
                 }
                 QueryTrace::Answered { id, msg_id, response_msg_id, error: Some((code, message)) } => {
-                    format!("#{} msg_id={msg_id:#x} -> {code} {message} (answer {response_msg_id:#x})", id.0)
+                    write!(line, "#{} msg_id={msg_id:#x} -> {code} {message} (answer {response_msg_id:#x})", id.0)
                 }
                 QueryTrace::Answered { id, msg_id, response_msg_id, error: None } => {
-                    format!("#{} msg_id={msg_id:#x} -> result (answer {response_msg_id:#x})", id.0)
+                    write!(line, "#{} msg_id={msg_id:#x} -> result (answer {response_msg_id:#x})", id.0)
                 }
                 QueryTrace::LeadGateOpened { how, after } => {
                     let how = match how {
@@ -2245,21 +2266,26 @@ impl SessionRuntime {
                         LeadGateOpen::Timeout => "timeout",
                         LeadGateOpen::NoLead => "no lead",
                     };
-                    format!("launch gate opened: {how} after {after:.3} s")
+                    write!(line, "launch gate opened: {how} after {after:.3} s")
                 }
-                QueryTrace::SaltCorrected { bad_msg_id } => format!("salt corrected for {bad_msg_id:#x}"),
-                QueryTrace::TimeCorrected { bad_msg_id, code } => format!("time corrected ({code}) for {bad_msg_id:#x}"),
+                QueryTrace::SaltCorrected { bad_msg_id } => write!(line, "salt corrected for {bad_msg_id:#x}"),
+                QueryTrace::TimeCorrected { bad_msg_id, code } => {
+                    write!(line, "time corrected ({code}) for {bad_msg_id:#x}")
+                }
             };
-            self.log(callbacks, LogLevel::Info, &line);
+            callbacks.on_log(LogLevel::Info, &line);
         }
     }
 
     pub(crate) fn pump_rpc_events(&mut self, now: Now, registry: &Registry, callbacks: &Arc<dyn EngineCallbacks>) {
         self.log_query_trace(callbacks);
         let mut reset_connection = false;
-        let mut events = std::mem::take(&mut self.undelivered);
-        events.extend(self.rpc.as_mut().map(RpcClient::drain_events).unwrap_or_default());
-        for event in events {
+        let mut events = std::mem::take(&mut self.event_scratch);
+        events.append(&mut self.undelivered);
+        if let Some(rpc) = self.rpc.as_mut() {
+            rpc.drain_events_into(&mut events);
+        }
+        for event in events.drain(..) {
             let current_key = self.rpc.as_ref().map(|rpc| rpc.session().auth_key_id());
             let refused = Self::refuses_temporary_key(&event);
             if matches!(event, RpcEvent::Completed { .. }) {
@@ -2327,6 +2353,9 @@ impl SessionRuntime {
                 }
                 callbacks.on_event(self.handle, EngineEvent::Rpc(event));
             }
+        }
+        if events.capacity() <= EVENT_SCRATCH_KEPT {
+            self.event_scratch = events;
         }
         if reset_connection && self.has_link() {
             self.close_connection(registry, now, false);

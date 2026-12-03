@@ -54,7 +54,7 @@ impl RpcClient {
     pub fn release_all(&mut self, now: Now) {
         self.handover = true;
         self.session.hand_over();
-        let ids: Vec<RequestId> = self.order.values().copied().collect();
+        let ids = self.submission_order();
         for id in ids {
             let Some(state) = self.requests.get(&id) else {
                 continue;
@@ -71,7 +71,7 @@ impl RpcClient {
         if self.requests.is_empty() {
             return;
         }
-        let ids: Vec<RequestId> = self.order.values().copied().collect();
+        let ids = self.submission_order();
         for id in ids {
             let Some(state) = self.requests.get(&id) else {
                 continue;

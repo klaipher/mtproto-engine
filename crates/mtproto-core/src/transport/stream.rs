@@ -111,14 +111,28 @@ impl TransportStream {
         }
         let mut frames = core::mem::take(&mut self.queued_frames);
         self.encryptor.apply(&mut frames);
-        let mut chunk = Vec::with_capacity(frames.len() + 64);
-        if let Some(header) = self.pending_header.take() {
-            chunk.extend_from_slice(&header);
-        }
-        chunk.extend_from_slice(&frames);
+        let header = self.pending_header.take();
         match &mut self.tls_writer {
-            Some(writer) => writer.write(&chunk, &mut self.outgoing),
-            None => self.outgoing.extend_from_slice(&chunk),
+            Some(writer) => {
+                let mut chunk = Vec::with_capacity(frames.len() + 64);
+                if let Some(header) = header {
+                    chunk.extend_from_slice(&header);
+                }
+                chunk.extend_from_slice(&frames);
+                writer.write(&chunk, &mut self.outgoing);
+            }
+            None => {
+                if let Some(header) = header {
+                    self.outgoing.extend_from_slice(&header);
+                }
+                // Nothing waiting: the encrypted frames become the output as they are, and the
+                // emptied output buffer queues the next frames.
+                if self.outgoing.is_empty() {
+                    core::mem::swap(&mut self.outgoing, &mut frames);
+                } else {
+                    self.outgoing.extend_from_slice(&frames);
+                }
+            }
         }
         frames.clear();
         self.queued_frames = frames;
@@ -132,6 +146,14 @@ impl TransportStream {
         core::mem::take(&mut self.outgoing)
     }
 
+    /// Hands the pending output over by swapping buffers with `empty`, which must be empty: the caller
+    /// gets the output without a copy and the transport keeps `empty`'s capacity for the next.
+    pub fn swap_outgoing(&mut self, empty: &mut Vec<u8>) {
+        debug_assert!(empty.is_empty());
+        empty.clear();
+        core::mem::swap(&mut self.outgoing, empty);
+    }
+
     pub fn outgoing(&self) -> &[u8] {
         &self.outgoing
     }
@@ -143,11 +165,8 @@ impl TransportStream {
     pub fn receive(&mut self, data: &[u8]) -> Result<(), TransportError> {
         match &self.tls {
             TlsState::Disabled => {
-                let start = self.scratch.len();
-                self.scratch.extend_from_slice(data);
-                self.decryptor.apply(&mut self.scratch[start..]);
-                self.decrypted_input.extend(&self.scratch);
-                self.scratch.clear();
+                let decryptor = &mut self.decryptor;
+                self.decrypted_input.extend_transformed(data, |bytes| decryptor.apply(bytes));
                 Ok(())
             }
             TlsState::WaitingForServerHello { client_random, secret } => {
@@ -327,6 +346,71 @@ mod tests {
             server.encryptor.apply(&mut oversized);
             client.receive(&oversized).unwrap();
             assert!(client.next_incoming().is_err(), "{framing:?}");
+        }
+    }
+
+    /// Output taken packet by packet (`take_outgoing` and `swap_outgoing`, so the encrypted frames move
+    /// into an empty output buffer without a copy) and output taken after several packets give the
+    /// server the same frames in order; input received in pieces of any size decodes to the same packets.
+    #[test]
+    fn output_taken_per_packet_or_at_once_and_input_in_pieces_carry_the_same_frames() {
+        for framing in [Framing::Abridged, Framing::Intermediate, Framing::PaddedIntermediate] {
+            let config = TransportConfig { framing, dc_id: 2, secret: None, unix_time: 0 };
+            let payloads: Vec<Vec<u8>> =
+                (0..6u8).map(|seed| encrypted_payload(seed + 1, 1 + seed as usize * 37)).collect();
+            let mut wires = Vec::new();
+            for per_packet in [false, true] {
+                let mut rng = XorShiftRandom::new(9);
+                let mut client = TransportStream::new(&config, &mut rng);
+                let mut wire = Vec::new();
+                let mut spare = Vec::with_capacity(4096);
+                for (index, payload) in payloads.iter().enumerate() {
+                    client.send_packet(payload, index % 2 == 1, &mut rng);
+                    if per_packet {
+                        if index % 2 == 0 {
+                            wire.extend_from_slice(&client.take_outgoing());
+                        } else {
+                            client.swap_outgoing(&mut spare);
+                            wire.extend_from_slice(&spare);
+                            spare.clear();
+                        }
+                        assert!(!client.has_outgoing());
+                    }
+                }
+                wire.extend_from_slice(&client.take_outgoing());
+                wires.push(wire);
+            }
+            assert_eq!(wires[0], wires[1], "{framing:?}: the same bytes either way");
+            let wire = &wires[0];
+            let header: [u8; 64] = wire[..64].try_into().unwrap();
+            let mut server = accept_obfuscated_header(&header, None).expect("header");
+            let mut rest = wire[64..].to_vec();
+            server.decryptor.apply(&mut rest);
+            let decoder = FrameDecoder::new(server.framing);
+            let mut input = InputBuffer::new();
+            input.extend(&rest);
+            for (index, payload) in payloads.iter().enumerate() {
+                assert_eq!(decoder.decode_client_frame(&mut input).unwrap(), Some((payload.clone(), index % 2 == 1)));
+            }
+            let mut rng = XorShiftRandom::new(10);
+            let mut reply = Vec::new();
+            for payload in &payloads {
+                encode_frame(server.framing, payload, false, &mut rng, &mut reply);
+            }
+            server.encryptor.apply(&mut reply);
+            let mut client_rng = XorShiftRandom::new(9);
+            let mut client = TransportStream::new(&config, &mut client_rng);
+            let mut received = Vec::new();
+            for (index, chunk) in reply.chunks(1 + reply.len() / 7).enumerate() {
+                let (a, b) = chunk.split_at(chunk.len().min(index));
+                client.receive(a).unwrap();
+                client.receive(b).unwrap();
+                while let Some(incoming) = client.next_incoming().unwrap() {
+                    received.push(incoming);
+                }
+            }
+            let expected: Vec<Incoming> = payloads.iter().cloned().map(Incoming::Packet).collect();
+            assert_eq!(received, expected, "{framing:?}");
         }
     }
 

@@ -66,3 +66,62 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
   rules change, update `gzip_body_start` with them. Repin Bazel only for the engine's crates
   (`CARGO_BAZEL_REPIN=1 CARGO_BAZEL_REPIN_ONLY=mtproto_engine_crates`) and keep the libz-sys annotation;
   `scripts/verify-ios-link.sh <unstripped binary>` must report "calls from flate2 to the system libz's inflate".
+
+### Crypto hot path: AES-IGE in vector registers, decryption and msg_key hash in one pass
+- What: `crypto::aes_ige` XORs the chaining blocks byte-wise (one `eor.16b`) instead of as `u128` (two
+  general-purpose registers and cross-domain moves on IGE's serial critical path). New `AesIgeDecryptor`
+  (decrypts from one buffer into another in pieces, chaining kept) and `Sha256Hasher`. `message::decrypt_message`
+  decrypts the packet straight into the plaintext buffer (no `to_vec` of the ciphertext) and updates the msg_key
+  SHA-256 after every piece (32 bytes, then 256), so the hash overlaps the AES chain. Same plaintext, same checks
+  (msg_key, then length, then padding).
+- Why: media downloads spent ~76% of the reactor thread in IGE decryption plus the msg_key hash (owner,
+  2026-12-02: measure everything, enable every optimisation). 512 KB message on an M4: 4.41 -> 2.40 cycles/byte;
+  1 GiB download -26 to -40% cycles.
+- Where: `crates/mtproto-core/src/crypto/{aes_ige,hash,mod}.rs`, `crates/mtproto-core/src/message.rs`
+  (`decrypt_and_hash`, `DECRYPT_HASH_PIECE`); commit 0356924.
+- Upstream: yes (pure speed-up, no format or behaviour change).
+- Sync: `cargo test -p mtproto-core --lib crypto:: message::`
+  (`piecewise_decrypt_and_hash_matches_one_pass_reference`, `decryptor_in_pieces_matches_one_shot`); if upstream
+  touches `decrypt_message`, keep the check order. Codegen check: the decrypt loop of `aes_ige_decrypt` in an
+  `aarch64` release build has no `fmov`/`mov.d` between the `aesd`/`aesimc` chains.
+
+### Query-trace log lines only for a host that keeps them (`mt_engine_set_log_filter`)
+- What: `EngineCallbacks::log_enabled(level)` (default true); `SessionRuntime::log_query_trace` asks it before
+  formatting the per-call trace (`msg #N …`, `#N … -> result …`, launch gate, salt and time corrections) and
+  formats each line once into one buffer. C ABI: `mt_engine_set_log_filter(engine, MTLogFilterCallback)`, set
+  once after create, NULL ignored; ABI version stays 5. `Session::take_trace_into` keeps the trace buffer.
+  The Swift wrapper (klaipher/nanogram `RustEngineRuntime.swift`) installs a filter that mirrors its log
+  callback (levels 0-1, the rest while `MTLogEnabled()`).
+- Why: two formatted lines per call were dropped by the host whenever network logging was off (the default):
+  -31% instructions for small calls.
+- Where: `crates/mtproto-engine/src/{types,session_runtime}.rs`, `crates/mtproto-core/src/session/mod.rs`,
+  `crates/mtproto-ffi/{src/lib.rs,include/mtproto_engine.h,tests/ffi.rs}`, `crates/mtproto-engine/tests/query_trace_log.rs`,
+  `crates/mtproto-bench/src/client.rs`, docs/swift-integration.md §8 and §15; commit 4124c79.
+- Upstream: yes (additive; a host without a filter gets every line as before).
+- Sync: `cargo test -p mtproto-engine --test query_trace_log` and `-p mtproto-ffi --test ffi`
+  (`log_filter_decides_whether_the_query_trace_is_formatted`); a new Info line on a per-call path should check
+  `log_enabled` too.
+
+### Fewer allocations, copies and syscalls per call and per byte
+- What: `id_hash::{IdHasher, IdMap, IdSet}` (folded multiply) for maps keyed by ids the client makes (Session
+  queries, by_msg_id, sends, containers, service_requests, pending_pings, sent_now; RpcClient requests); maps keyed
+  by server-announced ids keep SipHash. Receive path: `InputBuffer::extend_transformed` (CTR applied in the input
+  buffer, no staging copy); send path: frames go straight to the transport output, which becomes the connection's
+  write buffer by a swap (`TransportStream::swap_outgoing`, not while the buffer held proxy credentials).
+  `Connection::send_progress` and `SendQueueProbe`: one `getsockopt(SO_NWRITE)` per I/O turn, none while the queue
+  is known empty. `RpcClient::drain_events_into` and `SessionRuntime::event_scratch`; `RpcClient` has no `order`
+  map (submission order from each request's `seq`, `submission_order`) and keeps `dispatch_scratch`. (a883403's
+  `gunzip` into the declared size, `inflate_declared`, was replaced at integration by the system-zlib one-shot
+  decoder of the gzip section above; its test stays and passes on that decoder.)
+- Why: per-call bookkeeping dominated small calls (SipHash ~10%, allocations ~12%, getsockopt 1.5-3%); every
+  received byte was copied five times in user space.
+- Where: `crates/mtproto-core/src/{id_hash.rs,session/mod.rs,rpc/{mod,handover}.rs,transport/{buffer,stream}.rs,tl/mtproto.rs}`,
+  `crates/mtproto-engine/src/{connection,session_runtime}.rs`; commits 7832bac, 4a60403, af93855, 9aacee9,
+  b706679, 14594b4, a883403.
+- Upstream: yes (no behaviour change).
+- Sync: `cargo test --workspace`; the tests that pin them: `id_hash::tests`,
+  `output_taken_per_packet_or_at_once_and_input_in_pieces_carry_the_same_frames`,
+  `an_empty_send_queue_is_not_asked_again_until_the_next_write`, `drain_events_into_appends_what_drain_events_returns`,
+  `submission_order_is_kept_whatever_the_ids_and_the_answers`,
+  `gunzip_unpacks_into_the_declared_size_and_checks_the_trailer`. A new write path to the socket must go through
+  `Connection::flush` (it moves `written_total`, which the send-queue probe relies on).

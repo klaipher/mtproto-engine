@@ -63,7 +63,7 @@ Fault injection used by the engine tests (`crates/mtproto-testserver`): `TAG_TRA
 |---|---|---|---|---|---|---|---|
 | D01 | Packet shorter than header + 12-byte padding | P-130 | Error, close | Dropped | `Decrypt(TooShort)` → close | `msg::rejects_bad_shapes`, `msg::decrypt_never_panics` | ok |
 | D02 | `auth_key_id` of another key | P-130 | Error, close | Undecryptable | `Decrypt(AuthKeyMismatch)` → close | `msg::wrong_side_or_key_is_rejected` | ok |
-| D03 | `msg_key` mismatch (constant time, checked before any length field) | P-131, P-132 | Same | Same | Same | `msg::tampering_is_detected_everywhere`, `msg::rejects_forged_length_with_valid_msg_key`, `foreign_session_and_tampering_are_rejected` | ok |
+| D03 | `msg_key` mismatch (constant time, checked before any length field) | P-131, P-132 | Same | Same | Same; the SHA-256 is fed while the packet is decrypted (32 bytes, then 256 at a time) and compared only after the whole plaintext is hashed (Nanogram, 2026-12-02) | `msg::tampering_is_detected_everywhere`, `msg::rejects_forged_length_with_valid_msg_key`, `msg::piecewise_decrypt_and_hash_matches_one_pass_reference`, `foreign_session_and_tampering_are_rejected` | ok |
 | D04 | `message_data_length` negative, not a multiple of 4, or past the plaintext | P-133 | Error | Error | `Decrypt(InvalidLength)` | `msg::padding_bounds_are_enforced_after_authentication` | ok |
 | D05 | Padding outside 12..1024 | P-133 | Error | Error | `Decrypt(InvalidPadding)` | `msg::padding_bounds_are_enforced_after_authentication` | ok |
 | D06 | Wrong direction (`x = 0` instead of 8) | P-120 | Error | Error | `MsgKeyMismatch` | `msg::wrong_side_or_key_is_rejected` | ok |

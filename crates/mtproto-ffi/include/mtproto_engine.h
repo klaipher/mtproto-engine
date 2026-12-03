@@ -277,10 +277,16 @@ typedef struct {
 
 typedef void (*MTEventCallback)(void *context, MTSessionHandle session, const MTEvent *event);
 typedef void (*MTLogCallback)(void *context, int32_t level, MTString message);
+/* Non-zero when the host keeps log lines of `level` (0 error, 1 warning, 2 info, 3 debug). */
+typedef uint8_t (*MTLogFilterCallback)(void *context, int32_t level);
 
 MTEngine *mt_engine_create(uint32_t worker_threads, void *context, MTEventCallback on_event, MTLogCallback on_log);
 void mt_engine_destroy(MTEngine *engine);
 MTRequestId mt_engine_next_request_id(MTEngine *engine);
+/* Which log levels the host keeps, so the engine does not format lines it would drop (its per-call
+   query trace, two info lines per call). Runs on worker threads. Takes effect once; NULL is ignored.
+   Without it every line reaches on_log. */
+void mt_engine_set_log_filter(MTEngine *engine, MTLogFilterCallback filter);
 void mt_engine_set_network_available(MTEngine *engine, uint8_t available);
 void mt_engine_reset_connections(MTEngine *engine);
 /* The network the device is on now: an opaque key (a salted hash of what identifies it), empty when
