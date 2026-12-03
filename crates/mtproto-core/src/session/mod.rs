@@ -2030,8 +2030,9 @@ impl Session {
     /// reading in this very turn keeps its own pace (its acks and pings ride with its traffic, and a large
     /// answer's acknowledgement waits for the next request, `LARGE_ANSWER_ACK_DELAY`). Never with queries
     /// waiting to go (they leave within `QUERY_DELAY` and take a ping along), during a drain, over HTTP, or
-    /// when a send is due anyway.
-    pub fn sends_early(&mut self, now: Now) -> bool {
+    /// when a send is due anyway. `closes_at`: when the host will close the connection for idleness, if it
+    /// will; what would only be due after that never goes, so it does not go early either.
+    pub fn sends_early(&mut self, now: Now, closes_at: Option<f64>) -> bool {
         if !self.connected
             || self.http
             || self.drain_reset_at.is_some()
@@ -2043,13 +2044,14 @@ impl Session {
         {
             return false;
         }
+        let before_close = |at: f64| closes_at.is_none_or(|close| at < close);
         let ping = self.may_ping(now)
             && self
                 .last_ping_at
                 .zip(self.ping_due_at())
-                .is_some_and(|(sent, due)| due - now.mono <= (due - sent) * EARLY_SEND_SHARE);
+                .is_some_and(|(sent, due)| due - now.mono <= (due - sent) * EARLY_SEND_SHARE && before_close(due));
         let acks = !self.to_ack.is_empty()
-            && self.force_send_at.is_some_and(|at| at - now.mono <= ACK_DELAY * EARLY_SEND_SHARE);
+            && self.force_send_at.is_some_and(|at| at - now.mono <= ACK_DELAY * EARLY_SEND_SHARE && before_close(at));
         ping || acks
     }
 

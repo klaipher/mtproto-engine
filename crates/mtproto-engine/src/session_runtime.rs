@@ -2543,11 +2543,16 @@ impl SessionRuntime {
             }
         }
 
+        // As `next_deadline` has it: when the connection closes for idleness, if nothing keeps it.
+        let closes_at = match self.setup.idle_disconnect_after {
+            Some(idle) if !self.setup.keep_connected && !self.has_link_work() => Some(self.last_activity_at + idle),
+            _ => None,
+        };
         if let (Some(rpc), Some(connection)) = (&mut self.rpc, &self.connection)
             && connection.is_established()
             && self.handshake.is_none()
             && self.suspect_since.is_none()
-            && rpc.session_mut().sends_early(now)
+            && rpc.session_mut().sends_early(now, closes_at)
         {
             // The thread is awake anyway: a ping or acknowledgements due soon go now, not on a wake-up of their own.
             rpc.session_mut().send_early(now);
