@@ -72,9 +72,9 @@ pub const PROBE_BACKOFF_MAX: f64 = 4.0;
 pub const BACKLOG_SAMPLE_INTERVAL: f64 = 0.25;
 /// While a ping waits for its pong and the kernel send queue has not drained in this wait, it is sampled
 /// every `BACKLOG_SAMPLE_INTERVAL` from the start when it held this much at the last sample: a larger
-/// backlog may drain a little at a time (an upload). A smaller one (a ping and its acks) is sampled only
-/// from when its TCP ACK is due or the pong is late, whichever comes first
-/// (`Session::small_backlog_sample_after`): a pong on time ends the wait first, so earlier samples only woke
+/// backlog may drain a little at a time (an upload). A smaller one (a ping and its acks) is sampled once
+/// when its TCP ACK is due or the pong is late, whichever comes first (`Session::small_backlog_sample_after`),
+/// and then only once the pong is late: a pong on time ends the wait first, so earlier samples only woke
 /// the thread a time or two per ping on a 300-600 ms link. A change is dated when a sample sees it, never
 /// earlier, so the probe still waits a probe timeout after the drain (L08).
 pub const BACKLOG_SAMPLE_MIN_BYTES: usize = 16 * 1024;
@@ -1266,9 +1266,17 @@ impl Session {
     }
 
     /// When the kernel send queue is next sampled on a timer of its own while a ping waits for its pong (W03):
-    /// every `BACKLOG_SAMPLE_INTERVAL` until it has drained in this wait, for a backlog under
-    /// `BACKLOG_SAMPLE_MIN_BYTES` only from `small_backlog_sample_after` on. A drain is dated when a sample sees
-    /// it, so fewer samples only ever move the probe's deadline later.
+    /// every `BACKLOG_SAMPLE_INTERVAL` until it has drained in this wait; a backlog under
+    /// `BACKLOG_SAMPLE_MIN_BYTES` once at `small_backlog_sample_after` and, if it has not drained by then, again
+    /// only from when the pong is late. A drain is dated when a sample sees it, so fewer samples only ever move
+    /// the probe's deadline later.
+    ///
+    /// When the delay is on the path (a latency spike, bufferbloat either way), the ACK comes back with the late
+    /// pong. Sampling every 0.25 s from the first sample until it came cost up to `(1.5·rtt_peak - rtt - 0.25) /
+    /// 0.25` wake-ups per ping, which a spike keeps up for many pings (28 for a pong 7.55 s after an idle ping
+    /// at rtt 0.5 s and rtt_peak 6 s); now such a pong costs the one sample (review 2026-12-03 of RUST-WK-R3). A
+    /// far end whose ACK came that late and that never answers is then cut as it was before the first sample
+    /// moved earlier: a probe timeout after the pong is late, or two after the ping, whichever is sooner.
     fn next_backlog_sample_at(&self) -> Option<f64> {
         if self.probe_drained {
             return None;
@@ -1277,16 +1285,24 @@ impl Session {
         if self.outbound_backlog? >= BACKLOG_SAMPLE_MIN_BYTES {
             return Some(next);
         }
-        Some(next.max(self.unanswered_ping_since()? + self.small_backlog_sample_after()))
+        let since = self.unanswered_ping_since()?;
+        let first = since + self.small_backlog_sample_after();
+        if self.backlog_sampled_at < first {
+            return Some(next.max(first));
+        }
+        Some(next.max(since + self.pong_late_after()))
     }
 
     /// How long after a ping a small backlog (the ping and its acks) is first sampled: when its TCP ACK is due by
     /// the round trips measured so far, `rtt + max(2·rttvar, BACKLOG_SAMPLE_INTERVAL)`, or once the pong is late
     /// if that comes first. A pong on time ends the wait before it. Waiting for the late pong instead dated the
     /// drain up to `4·rttvar` (a jittery link) or `1.5·rtt_peak - rtt` (after a spike, which decays only ×0.9 a
-    /// round trip) after the ACK, and the probe cut a far end that took the bytes and never answers that much
-    /// later; once that reached the probe timeout, only the turn at the probe's deadline saw the drain and the
-    /// cut came a second probe timeout later (review 2026-12-03, RUST-WK-R3).
+    /// round trip) after the ACK was due, and the probe cut a far end that took the bytes and never answers that
+    /// much later; once that reached the probe timeout, only the turn at the probe's deadline saw the drain and
+    /// the cut came a second probe timeout later (review 2026-12-03, RUST-WK-R3). Now a far end whose ACK came by
+    /// this sample is cut a probe timeout after it: `max(2·rttvar, 0.25 s)` and a probe timeout after the drain
+    /// when the ACK comes one round trip after the ping, up to `rtt` more when a TCP-terminating proxy ACKs at
+    /// once.
     fn small_backlog_sample_after(&self) -> f64 {
         (self.rtt + (2.0 * self.rtt_var).max(BACKLOG_SAMPLE_INTERVAL)).min(self.pong_late_after())
     }

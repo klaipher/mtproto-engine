@@ -556,9 +556,10 @@ fn ping_on(
 /// While a ping waits, a small backlog (a ping and its acks) is sampled only from when its TCP ACK is due
 /// (`rtt + max(2 × rttvar, 0.25 s)`) or the pong is late by the round trips measured so far (`1.5 × rtt_peak`
 /// or `rtt + 4 × rttvar`, the probe timeout less 0.25 s), whichever comes first: a pong on time ends the wait
-/// first, so on a 300-600 ms link earlier samples cost a wake-up or two per ping for nothing. A backlog that never leaves is still cut a probe timeout after the ping. A backlog of
-/// `BACKLOG_SAMPLE_MIN_BYTES` or more (an upload drains a little at a time), and any backlog before the
-/// first round trip is measured, is sampled every 0.25 s from the start.
+/// first, so on a 300-600 ms link earlier samples cost a wake-up or two per ping for nothing. A backlog that
+/// never leaves is still cut a probe timeout after the ping. A backlog of `BACKLOG_SAMPLE_MIN_BYTES` or more
+/// (an upload drains a little at a time), and any backlog before the first round trip is measured, is sampled
+/// every 0.25 s from the start.
 #[test]
 fn a_small_backlog_is_sampled_once_the_pong_is_late() {
     let stuck = ping_on_a_link(0.3, |_| 300, &[], None);
@@ -665,6 +666,58 @@ fn a_silent_far_end_is_cut_a_probe_timeout_after_the_ack_on_jittery_links_and_af
             cut - rtt - silent.timeout,
             silent.timeout
         );
+    }
+}
+
+/// When the delay is on the path (a latency spike, bufferbloat either way), a ping's TCP ACK comes back with its
+/// late pong, so the small backlog has not drained at its first sample. Sampling it every 0.25 s from there woke
+/// the thread once a quarter second until the pong: 28 times for an idle ping at rtt 0.5 s, rttvar 0.1 s and
+/// rtt_peak 6 s whose pong came 7.55 s later, and a spike's peak lasts many pings. A small backlog is sampled
+/// once when its ACK is due and then again only once the pong is late, so such a pong costs no more wake-ups
+/// than one whose ACK came on time: at most one on an idle connection. A far end whose ACK is that late and
+/// that never answers is then seen drained once the pong is late or at the probe's deadline, as before the
+/// first sample moved earlier, and cut within two probe timeouts of the ping.
+#[test]
+fn a_late_pong_that_brings_its_ack_costs_one_wake_up_at_most() {
+    for (ping, rtt, rtt_var, rtt_peak) in [
+        (Ping::Idle, 0.5, 0.1, 6.0),
+        (Ping::Idle, 0.5, 0.25, 3.0),
+        (Ping::Idle, 0.4, 0.4, 0.4),
+        (Ping::WithQuery, 0.3, 0.3, 0.9),
+        (Ping::WithQuery, 2.0, 0.0, 6.0),
+    ] {
+        let link = || harness_with_link(rtt, rtt_var, rtt_peak);
+        let late_after = link().session.pong_late_after();
+        let timeout = link().session.probe_timeout();
+        let case = format!("{ping:?} ping, rtt {rtt} s, rttvar {rtt_var} s, peak {rtt_peak} s");
+        let mut pong = rtt + 0.05;
+        while pong < late_after.min(timeout) {
+            let acked_on_time = ping_on(link(), ping, |after| if after < rtt { 120 } else { 0 }, &[], Some(pong));
+            let acked_with_pong = ping_on(link(), ping, |after| if after < pong { 120 } else { 0 }, &[], Some(pong));
+            assert_eq!(acked_with_pong.cut_after, None, "{case}: pong {pong:.2} s after the ping");
+            assert!(
+                acked_with_pong.wakes <= acked_on_time.wakes,
+                "{case}: pong {pong:.2} s after the ping, woken {} times with its ACK, {} with the ACK on time",
+                acked_with_pong.wakes,
+                acked_on_time.wakes
+            );
+            if let Ping::Idle = ping {
+                assert!(acked_with_pong.wakes <= 1, "{case}: pong {pong:.2} s, woken {} times", acked_with_pong.wakes);
+            }
+            pong += 0.2;
+        }
+        if let Ping::WithQuery = ping {
+            continue;
+        }
+        for ack in [rtt + 0.6, rtt + 1.1] {
+            let silent = ping_on(link(), ping, |after| if after < ack { 120 } else { 0 }, &[], None);
+            let cut = silent.cut_after.expect("a far end that took the bytes and never answers is cut");
+            assert!(cut >= ack + timeout, "{case}: ACK {ack:.2} s after the ping, cut at {cut:.3} s");
+            assert!(
+                cut <= late_after.min(timeout) + timeout + BACKLOG_SAMPLE_INTERVAL + 0.01,
+                "{case}: ACK {ack:.2} s after the ping, cut at {cut:.3} s, probe timeout {timeout:.3} s"
+            );
+        }
     }
 }
 
