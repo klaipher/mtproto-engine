@@ -14,32 +14,49 @@ use mtproto_engine::{
 use mtproto_testserver::*;
 
 #[derive(Default)]
+struct Counts {
+    completed: usize,
+    usage_reports: usize,
+}
+
+#[derive(Default)]
 struct Collector {
-    completed: Mutex<usize>,
+    counts: Mutex<Counts>,
     condvar: Condvar,
 }
 
 impl EngineCallbacks for Collector {
     fn on_event(&self, _session: SessionHandle, event: EngineEvent) {
-        if matches!(event, EngineEvent::Rpc(RpcEvent::Completed { .. })) {
-            *self.completed.lock().unwrap() += 1;
-            self.condvar.notify_all();
+        let mut counts = self.counts.lock().unwrap();
+        match event {
+            EngineEvent::Rpc(RpcEvent::Completed { .. }) => counts.completed += 1,
+            EngineEvent::NetworkUsage { .. } => counts.usage_reports += 1,
+            _ => return,
         }
+        self.condvar.notify_all();
     }
 }
 
 impl Collector {
-    fn wait_for(&self, count: usize, timeout: Duration) -> bool {
+    fn wait_until(&self, timeout: Duration, done: impl Fn(&Counts) -> bool) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut completed = self.completed.lock().unwrap();
-        while *completed < count {
+        let mut counts = self.counts.lock().unwrap();
+        while !done(&counts) {
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            completed = self.condvar.wait_timeout(completed, deadline - now).unwrap().0;
+            counts = self.condvar.wait_timeout(counts, deadline - now).unwrap().0;
         }
         true
+    }
+
+    fn wait_for(&self, count: usize, timeout: Duration) -> bool {
+        self.wait_until(timeout, |counts| counts.completed >= count)
+    }
+
+    fn usage_reports(&self) -> usize {
+        self.counts.lock().unwrap().usage_reports
     }
 }
 
@@ -107,5 +124,38 @@ fn each_thread_counts_its_own_wake_ups_and_the_packets_its_sessions_send() {
     assert_eq!(stats[2].io_events, 0, "{stats:?}");
     let sent: u64 = stats.iter().map(|thread| thread.packets_sent).sum();
     assert!(sent <= server.with_stats(|stats| stats.client_packets) as u64, "{stats:?}");
+    engine.shutdown();
+}
+
+/// A call answered on a quiet connection costs no wake-up just to report its few bytes: they go out with
+/// the next turn the thread is awake for (here the next call's), where each answer used to take a timer
+/// wake-up of its own `usage_report_interval` later. The same held for every pong of an idle session.
+#[test]
+fn an_answered_call_costs_no_wake_up_to_report_its_usage() {
+    let key = random_key(8);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let collector = Arc::new(Collector::default());
+    let config = EngineConfig { worker_threads: 2, ..EngineConfig::default() };
+    let interval = config.usage_report_interval;
+    let engine = Engine::new(config, collector.clone()).unwrap();
+    let main = engine.create_session(setup(&server, &key, SessionRole::Main));
+    engine.send(main, request(1));
+    assert!(collector.wait_for(1, Duration::from_secs(10)));
+    // The session's first report tells the host which interface it is on, within the interval.
+    assert!(collector.wait_until(Duration::from_secs(10), |counts| counts.usage_reports >= 1));
+    engine.send(main, request(2));
+    assert!(collector.wait_for(2, Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(100));
+    let before = engine.worker_stats()[0];
+    std::thread::sleep(Duration::from_secs_f64(interval + 1.5));
+    let quiet = engine.worker_stats()[0].since(&before);
+    assert_eq!(quiet.polls, 0, "the answer's usage woke the thread: {quiet:?}");
+    let reports = collector.usage_reports();
+    engine.send(main, request(3));
+    assert!(collector.wait_for(3, Duration::from_secs(10)));
+    assert!(
+        collector.wait_until(Duration::from_secs(1), |counts| counts.usage_reports > reports),
+        "the next call's turn reports the bytes that waited"
+    );
     engine.shutdown();
 }

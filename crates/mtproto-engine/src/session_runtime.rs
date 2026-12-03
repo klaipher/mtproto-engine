@@ -71,6 +71,11 @@ const MAX_INITIALIZED_KEYS: usize = 256;
 pub const UNAVAILABLE_PROBE_INTERVAL: f64 = 30.0;
 pub const RESOLVE_RETRY_MIN: f64 = 1.0;
 pub const RESOLVE_RETRY_MAX: f64 = 8.0;
+/// Pending usage at or above this many bytes is reported within `EngineConfig::usage_report_interval`,
+/// as is the first report and one for another kind of interface than the last report named; less waits
+/// for a turn the thread is awake for anyway (a ping, an answer, a call), `USAGE_REPORT_IDLE_DELAY` at most.
+pub const USAGE_REPORT_PROMPT_BYTES: u64 = 16 * 1024;
+pub const USAGE_REPORT_IDLE_DELAY: f64 = 60.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseReason {
@@ -206,6 +211,9 @@ pub struct SessionRuntime {
     reported_in: u64,
     reported_out: u64,
     last_usage_report: f64,
+    /// The interface kind the last `NetworkUsage` event named (None before the first): the host takes the
+    /// network type of its answers from it.
+    reported_cellular: Option<bool>,
     resolved: Option<ResolvedHost>,
     /// The resolved address of a name that last answered: a new lookup of the name tries it first.
     answered_address: Option<(String, SocketAddr)>,
@@ -290,6 +298,7 @@ impl SessionRuntime {
             reported_in: 0,
             reported_out: 0,
             last_usage_report: now.mono,
+            reported_cellular: None,
             resolved: None,
             answered_address: None,
             dns: HashMap::new(),
@@ -337,6 +346,12 @@ impl SessionRuntime {
 
     fn has_link(&self) -> bool {
         self.connection.is_some() || self.http.as_ref().is_some_and(HttpState::has_conns)
+    }
+
+    /// Whether the session holds a socket or host stream open: its connection, a racer, HTTP connections
+    /// or an Auto probe. The worker re-checks a thread with any open at least every minute.
+    pub fn holds_link(&self) -> bool {
+        self.has_link() || self.racer.is_some() || !self.auto.probes.is_empty()
     }
 
     pub fn race_token(&self) -> Token {
@@ -2557,6 +2572,20 @@ impl SessionRuntime {
             }
         }
 
+        // As `next_deadline` has it: when the connection closes for idleness, if nothing keeps it.
+        let closes_at = match self.setup.idle_disconnect_after {
+            Some(idle) if !self.setup.keep_connected && !self.has_link_work() => Some(self.last_activity_at + idle),
+            _ => None,
+        };
+        if let (Some(rpc), Some(connection)) = (&mut self.rpc, &self.connection)
+            && connection.is_established()
+            && self.handshake.is_none()
+            && self.suspect_since.is_none()
+            && rpc.session_mut().sends_early(now, closes_at)
+        {
+            // The thread is awake anyway: a ping or acknowledgements due soon go now, not on a wake-up of their own.
+            rpc.session_mut().send_early(now);
+        }
         self.flush_output(registry, now, callbacks, rng);
         if let (Some(rpc), Some(connection)) = (&mut self.rpc, &self.connection)
             && connection.is_established()
@@ -2673,8 +2702,39 @@ impl SessionRuntime {
         self.reported_in = 0;
         self.reported_out = 0;
         if incoming > 0 || outgoing > 0 {
+            self.reported_cellular = Some(self.cellular);
             callbacks.on_event(self.handle, EngineEvent::NetworkUsage { incoming, outgoing, cellular: self.cellular });
         }
+    }
+
+    /// When the thread must wake up just to report usage (None: nothing pending). `report_usage` runs in
+    /// every turn, so a small amount on the interface the host already knows waits for a turn the thread
+    /// is awake for anyway: an idle connection's ping and pong no longer cost a wake-up of their own 2 s
+    /// later. The bytes `report_usage` would report and the interface kind it would name, as it counts them.
+    fn usage_deadline(&self, config: &EngineConfig) -> Option<f64> {
+        let mut bytes = self.reported_in + self.reported_out;
+        let mut cellular = self.cellular;
+        if let Some(connection) = &self.connection {
+            cellular = connection.cellular;
+            bytes += connection.bytes_in + connection.bytes_out;
+        }
+        if let Some(http) = &self.http
+            && http.has_conns()
+        {
+            let (pending, on_cellular) = http.pending_usage();
+            bytes += pending;
+            cellular = on_cellular;
+        }
+        if bytes == 0 {
+            return None;
+        }
+        let prompt = bytes >= USAGE_REPORT_PROMPT_BYTES || self.reported_cellular != Some(cellular);
+        let delay = if prompt {
+            config.usage_report_interval
+        } else {
+            USAGE_REPORT_IDLE_DELAY.max(config.usage_report_interval)
+        };
+        Some(self.last_usage_report + delay)
     }
 
     pub fn next_deadline(&mut self, now: Now, config: &EngineConfig) -> Option<f64> {
@@ -2734,11 +2794,8 @@ impl SessionRuntime {
         if !self.undelivered.is_empty() {
             deadline = deadline.min(now.mono);
         }
-        if self.reported_in > 0
-            || self.reported_out > 0
-            || self.connection.as_ref().is_some_and(|connection| connection.bytes_in > 0 || connection.bytes_out > 0)
-        {
-            deadline = deadline.min(self.last_usage_report + config.usage_report_interval);
+        if let Some(at) = self.usage_deadline(config) {
+            deadline = deadline.min(at);
         }
         deadline.is_finite().then_some(deadline)
     }
@@ -2783,8 +2840,8 @@ impl SessionRuntime {
         if !self.undelivered.is_empty() {
             deadline = deadline.min(now.mono);
         }
-        if self.reported_in > 0 || self.reported_out > 0 || self.http.as_ref().is_some_and(HttpState::has_usage) {
-            deadline = deadline.min(self.last_usage_report + config.usage_report_interval);
+        if let Some(at) = self.usage_deadline(config) {
+            deadline = deadline.min(at);
         }
         deadline.is_finite().then_some(deadline)
     }
@@ -2916,6 +2973,53 @@ mod tests {
             "foreign result ignored"
         );
         assert_eq!(resolver.calls, 3);
+    }
+
+    #[derive(Default)]
+    struct Events(std::sync::Mutex<Vec<EngineEvent>>);
+
+    impl EngineCallbacks for Events {
+        fn on_event(&self, _session: SessionHandle, event: EngineEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// A ping's or a small answer's bytes wait for a turn the thread is awake for anyway: an idle
+    /// session's pong used to cost a wake-up of its own 2 s after the ping, just to report ~100 bytes.
+    /// The first report, a change of interface kind and 16 KB or more still go out within the interval.
+    #[test]
+    fn small_usage_waits_for_a_turn_the_thread_is_awake_for() {
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let setup = SessionSetup::new(2, SessionRole::Main, Vec::new());
+        let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), now, &mut OsRandom::new());
+        let config = EngineConfig::default();
+        let prompt = Some(now.mono + config.usage_report_interval);
+        assert_eq!(runtime.next_deadline(now, &config), None);
+
+        runtime.reported_in = 300;
+        assert_eq!(runtime.next_deadline(now, &config), prompt, "the first report tells the host the interface");
+        runtime.reported_cellular = Some(false);
+        assert_eq!(runtime.next_deadline(now, &config), Some(now.mono + USAGE_REPORT_IDLE_DELAY));
+        runtime.reported_cellular = Some(true);
+        assert_eq!(runtime.next_deadline(now, &config), prompt, "another interface kind is reported promptly");
+        runtime.reported_cellular = Some(false);
+        runtime.reported_out = USAGE_REPORT_PROMPT_BYTES;
+        assert_eq!(runtime.next_deadline(now, &config), prompt, "16 KB or more is reported promptly");
+        runtime.reported_out = 0;
+
+        let events = Arc::new(Events::default());
+        let callbacks: Arc<dyn EngineCallbacks> = events.clone();
+        let early = Now { mono: now.mono + 1.0, unix: now.unix + 1.0 };
+        runtime.report_usage(early, &config, &callbacks);
+        assert!(events.0.lock().unwrap().is_empty(), "never more often than the interval");
+        let awake = Now { mono: now.mono + 2.5, unix: now.unix + 2.5 };
+        runtime.report_usage(awake, &config, &callbacks);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            vec![EngineEvent::NetworkUsage { incoming: 300, outgoing: 0, cellular: false }],
+            "a turn the thread is awake for reports it"
+        );
+        assert_eq!(runtime.next_deadline(awake, &config), None);
     }
 }
 

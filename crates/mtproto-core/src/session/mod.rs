@@ -53,11 +53,22 @@ pub const IMMEDIATE_ACK_SIZE: usize = 16 * 1024;
 /// request for a download's next part: on a starved uplink a packet of its own costs as much as the
 /// request, and the server keeps unacknowledged answers far longer than this.
 pub const LARGE_ANSWER_ACK_DELAY: f64 = 1.0;
+/// On a turn its thread is awake for anyway, a session sends its ping once it is due within this share of
+/// its interval (and may go), and its acknowledgements once their flush is due within this share of
+/// `ACK_DELAY` (`Session::sends_early`), so that sessions sharing a thread wake it together.
+pub const EARLY_SEND_SHARE: f64 = 0.25;
 pub const PROBE_TIMEOUT_MIN: f64 = 1.0;
 pub const PROBE_TIMEOUT_MAX: f64 = 8.0;
 pub const PROBE_TIMEOUT_INITIAL: f64 = 4.0;
 pub const PROBE_BACKOFF_MAX: f64 = 4.0;
 pub const BACKLOG_SAMPLE_INTERVAL: f64 = 0.25;
+/// While a ping waits for its pong and the kernel send queue has not drained in this wait, it is sampled
+/// every `BACKLOG_SAMPLE_INTERVAL` from the start when it held this much at the last sample: a larger
+/// backlog may drain a little at a time (an upload). A smaller one (a ping and its acks) is sampled only
+/// once the pong is late (`Session::pong_late_after`): a pong on time ends the wait first, so earlier
+/// samples only woke the thread a time or two per ping on a 300-600 ms link. A change is dated when a
+/// sample sees it, never earlier, so the probe still waits a probe timeout after the drain (L08).
+pub const BACKLOG_SAMPLE_MIN_BYTES: usize = 16 * 1024;
 pub const DROPPED_ANSWER_LIMIT: usize = 8 * 1024 * 1024;
 pub const DROPPED_ANSWER_WINDOW: f64 = 10.0;
 pub const RESPONSE_UNPACK_FAILED: &str = "RESPONSE_UNPACK_FAILED";
@@ -1234,10 +1245,30 @@ impl Session {
         let base = if self.rtt == 0.0 {
             PROBE_TIMEOUT_INITIAL
         } else {
-            ((self.rtt + 4.0 * self.rtt_var).max(self.rtt_peak * 1.5) + 0.25)
-                .clamp(PROBE_TIMEOUT_MIN, PROBE_TIMEOUT_MAX)
+            (self.pong_late_after() + 0.25).clamp(PROBE_TIMEOUT_MIN, PROBE_TIMEOUT_MAX)
         };
         base * self.probe_backoff
+    }
+
+    /// How long after a ping its pong is late by the round trips measured so far, 0 before the first: the
+    /// probe timeout is this and a quarter of a second more.
+    fn pong_late_after(&self) -> f64 {
+        if self.rtt == 0.0 { 0.0 } else { (self.rtt + 4.0 * self.rtt_var).max(self.rtt_peak * 1.5) }
+    }
+
+    /// When the kernel send queue is next sampled on a timer of its own while a ping waits for its pong (W03):
+    /// every `BACKLOG_SAMPLE_INTERVAL` until it has drained in this wait, for a backlog under
+    /// `BACKLOG_SAMPLE_MIN_BYTES` only once the pong is late. A drain is dated when a sample sees it, so
+    /// fewer samples only ever move the probe's deadline later.
+    fn next_backlog_sample_at(&self) -> Option<f64> {
+        if self.probe_drained {
+            return None;
+        }
+        let next = self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL;
+        if self.outbound_backlog? >= BACKLOG_SAMPLE_MIN_BYTES {
+            return Some(next);
+        }
+        Some(next.max(self.unanswered_ping_since()? + self.pong_late_after()))
     }
 
     pub fn unanswered_ping_since(&self) -> Option<f64> {
@@ -2006,6 +2037,45 @@ impl Session {
         if !self.to_ack.is_empty() {
             self.send_before(now.mono);
         }
+    }
+
+    /// On a turn its thread is awake for anyway: whether the session would soon wake the thread up just to
+    /// send something it may send now. That is its ping, once one may go (`may_ping`) and it is due within
+    /// the last `EARLY_SEND_SHARE` of its interval, or its acknowledgements, once their flush is due within
+    /// that share of `ACK_DELAY`. Sent now, sessions sharing a thread (several accounts' main sessions,
+    /// workers after a download) wake it, and the radio, together instead of each on its own, and a ping
+    /// only ever goes earlier than due, never later. Only an idle session does it: one awaiting an answer or
+    /// reading in this very turn keeps its own pace (its acks and pings ride with its traffic, and a large
+    /// answer's acknowledgement waits for the next request, `LARGE_ANSWER_ACK_DELAY`). Never with queries
+    /// waiting to go (they leave within `QUERY_DELAY` and take a ping along), during a drain, over HTTP, or
+    /// when a send is due anyway. `closes_at`: when the host will close the connection for idleness, if it
+    /// will; what would only be due after that never goes, so it does not go early either.
+    pub fn sends_early(&mut self, now: Now, closes_at: Option<f64>) -> bool {
+        if !self.connected
+            || self.http
+            || self.drain_reset_at.is_some()
+            || self.force_send_at.is_some_and(|at| at <= now.mono)
+            || self.last_read_at >= now.mono
+            || self.is_awaiting_responses()
+            || self.has_queries_to_send()
+            || !self.salts.has_valid_salt(self.server_time(now))
+        {
+            return false;
+        }
+        let before_close = |at: f64| closes_at.is_none_or(|close| at < close);
+        let ping = self.may_ping(now)
+            && self
+                .last_ping_at
+                .zip(self.ping_due_at())
+                .is_some_and(|(sent, due)| due - now.mono <= (due - sent) * EARLY_SEND_SHARE && before_close(due));
+        let acks = !self.to_ack.is_empty()
+            && self.force_send_at.is_some_and(|at| at - now.mono <= ACK_DELAY * EARLY_SEND_SHARE && before_close(at));
+        ping || acks
+    }
+
+    /// Sends what `sends_early` found due soon with the next flush.
+    pub fn send_early(&mut self, now: Now) {
+        self.send_before(now.mono);
     }
 
     pub fn progress_target(&self, head: &[u8]) -> Option<QueryId> {
@@ -3087,9 +3157,10 @@ impl Session {
             deadline = deadline.min(due);
         }
         if let Some(at) = self.probe_deadline() {
-            deadline = deadline
-                .min((at + 0.002).max(self.probe_held_until(now)))
-                .min(self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL);
+            deadline = deadline.min((at + 0.002).max(self.probe_held_until(now)));
+            if let Some(sample_at) = self.next_backlog_sample_at() {
+                deadline = deadline.min(sample_at);
+            }
         }
         for (request_id, request) in &self.service_requests {
             if self.ask_in_flight(*request_id) {

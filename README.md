@@ -34,7 +34,10 @@ instead:
   others, so decrypting a 512 KB file part never blocks the main session;
 - owns each session on exactly one thread (actor style, no locks on the hot path);
 - accepts commands from any thread through a channel plus a mio waker, never blocking the caller;
-- delivers events on the session's thread; the Swift wrapper hops to its own per-session queue.
+- delivers events on the session's thread; the Swift wrapper hops to its own per-session queue;
+- wakes a thread only for work that is due: a thread without an open connection sleeps until its nearest
+  deadline or a command, and small chores (usage reports, a ping or acks due soon) ride on turns the thread
+  is awake for anyway (`docs/protocol-coverage.md` §18).
 
 ## Protocol behaviour (highlights)
 

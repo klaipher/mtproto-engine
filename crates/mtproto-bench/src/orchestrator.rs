@@ -269,6 +269,26 @@ pub fn nanogram_idle_suite() -> Vec<Scenario> {
     ]
 }
 
+/// The idle scenarios of `nanogram-idle` over links with a real round trip: on loopback a pong comes back
+/// within a millisecond, so nothing that runs while a ping waits for it shows (`--suite nanogram-idle-links`).
+pub fn nanogram_idle_links_suite() -> Vec<Scenario> {
+    let idle = nanogram_idle_suite();
+    let pick = |name: &str| idle.iter().find(|scenario| scenario.name == name).cloned().expect("idle scenario");
+    let mut scenarios = Vec::new();
+    for (name, link) in [
+        ("idle-online", "3g"),
+        ("idle-offline", "3g"),
+        ("idle-online", "satellite"),
+        ("idle-online-connected", "satellite"),
+    ] {
+        let mut scenario = pick(&format!("nanogram-idle/{name}"));
+        scenario.name = format!("nanogram-idle-links/{name}-{link}");
+        scenario.profile = link.into();
+        scenarios.push(scenario);
+    }
+    scenarios
+}
+
 /// Long CPU-bound runs to sample with a profiler (`bench/nanogram-perf.sh --parts profile`).
 pub fn nanogram_profile_suite() -> Vec<Scenario> {
     let iphone = |args: ClientArgs| ClientArgs { worker_threads: IPHONE_WORKER_THREADS, deadline: 900.0, ..args };
@@ -301,6 +321,9 @@ pub fn suite(name: &str, include_real: bool) -> Vec<Scenario> {
     }
     if name == "nanogram-idle" {
         return nanogram_idle_suite();
+    }
+    if name == "nanogram-idle-links" {
+        return nanogram_idle_links_suite();
     }
     if name == "weak" {
         return weak_suite();

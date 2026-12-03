@@ -3031,6 +3031,75 @@ fn an_idle_worker_making_a_key_does_not_spin() {
     );
 }
 
+/// A worker that answered its call and dropped its connection after its idle time asks to be woken for
+/// nothing, and driving it an hour or a day later sends and reports nothing: its thread may sleep until a
+/// command comes (`worker::poll_wait`) instead of looking at it every minute, as it used to.
+#[test]
+fn an_idle_worker_after_its_idle_disconnect_needs_no_wake_up() {
+    let key = random_key(9003);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let mut poll = mio::Poll::new().unwrap();
+    let mut events = mio::Events::with_capacity(64);
+    let mut scratch = vec![0u8; 256 * 1024];
+    let mut rng = OsRandom::new();
+    let start = crate::clock::now();
+    let mut setup = SessionSetup::new(
+        2,
+        SessionRole::Worker { requires_auth_token: false },
+        vec![DcAddress { host: "127.0.0.1".into(), port: server.address.port(), secret: None }],
+    );
+    setup.auth_key = Some(material(&key, start));
+    setup.keep_connected = false;
+    setup.idle_disconnect_after = Some(5.0);
+    let mut runtime = SessionRuntime::new(SessionHandle(1), setup, Token(16), start, &mut rng);
+    let recorder = Arc::new(Recorder::default());
+    let callbacks: Arc<dyn EngineCallbacks> = recorder.clone();
+    let config = EngineConfig::default();
+    let mut resolver = NoLookups;
+    runtime.send(plain_request(1), start);
+    let mut now = start;
+    let mut completed = false;
+    for turn in 0..3000 {
+        now = Now { mono: start.mono + f64::from(turn) * 0.01, unix: start.unix + f64::from(turn) * 0.01 };
+        poll.poll(&mut events, Some(Duration::from_millis(1))).unwrap();
+        for event in events.iter() {
+            let readable = event.is_readable() || event.is_read_closed() || event.is_error();
+            let writable = event.is_writable() || event.is_write_closed();
+            runtime.handle_io(
+                event.token(),
+                readable,
+                writable,
+                poll.registry(),
+                &mut scratch,
+                now,
+                &callbacks,
+                &mut rng,
+            );
+        }
+        runtime.drive(poll.registry(), now, &mut resolver, &config, &callbacks, &mut rng);
+        completed |= recorder
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, event)| matches!(event, EngineEvent::Rpc(RpcEvent::Completed { id: RequestId(1), .. })));
+    }
+    assert!(completed, "the call was answered");
+    assert!(!runtime.holds_link(), "the worker dropped its connection after its idle time");
+    assert_eq!(runtime.next_deadline(now, &config), None, "and asks to be woken for nothing");
+    recorder.events.lock().unwrap().clear();
+    let packets = server.with_stats(|stats| stats.client_packets);
+    for later in [3600.0, 86_400.0] {
+        let later = Now { mono: now.mono + later, unix: now.unix + later };
+        runtime.drive(poll.registry(), later, &mut resolver, &config, &callbacks, &mut rng);
+        assert!(recorder.events.lock().unwrap().is_empty(), "{:?}", recorder.events.lock().unwrap());
+        assert!(!runtime.holds_link());
+        assert_eq!(runtime.next_deadline(later, &config), None);
+    }
+    assert_eq!(server.with_stats(|stats| stats.client_packets), packets);
+    runtime.shutdown(poll.registry(), now);
+}
+
 /// HTTP during a bad_msg 17 drain: no long poll is renewed (`poll_http_transmit` sends nothing while a
 /// drain waits), so answers that come after the parked polls are used up never arrive; the drain then
 /// gives up and the session resets, and those queries run again.

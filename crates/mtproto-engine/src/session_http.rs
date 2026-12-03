@@ -187,8 +187,11 @@ impl HttpState {
         (incoming, outgoing, cellular)
     }
 
-    pub(super) fn has_usage(&self) -> bool {
-        self.conns.iter().any(|conn| conn.bytes_in > 0 || conn.bytes_out > 0)
+    /// What `take_usage` would take now: the bytes, and whether any connection is on cellular.
+    pub(super) fn pending_usage(&self) -> (u64, bool) {
+        self.conns.iter().fold((0, false), |(bytes, cellular), conn| {
+            (bytes + conn.bytes_in + conn.bytes_out, cellular || conn.cellular)
+        })
     }
 
     pub(super) fn shrink(&mut self) {
