@@ -20,7 +20,8 @@ num-integer = "=0.1.47"
 getrandom = "=0.3.4"
 # gzip_packed through the system zlib (Apple's on iOS and macOS, `-lz`): it inflates server answers with
 # about half the instructions of miniz_oxide (rust_backend) and of zlib-rs (mtproto-bench gzip, 2026-12-02).
-# flate2 still parses the gzip header and computes CRC-32 itself (crc32fast, ARMv8 CRC instructions).
+# The engine parses the gzip header itself (tl::mtproto::gunzip); flate2 computes the CRC-32 (crc32fast,
+# ARMv8 CRC instructions).
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 zeroize = "=1.9.0"
 thiserror = "=2.0.17"

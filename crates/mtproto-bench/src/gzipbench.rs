@@ -4,13 +4,17 @@
 //! English and Ukrainian with a skewed word distribution, ids, dates, peers, entities, some photo
 //! media with random hashes and file references), a dialogs-like blob (dialogs, top messages, users
 //! with random access hashes and stripped thumbnails, chats) of 50 to 500 KB, and a 2 MB
-//! difference. Each is packed with the engine's own `gzip` (flate2, default level) and unpacked:
+//! difference. Each is packed once, by the build that runs `mtproto-bench gzip`, with its `gzip`
+//! (flate2, default level), and every build unpacks those same bytes (`INPUTS_ENV`). Packed by each
+//! build's own encoder, the inputs differed between builds: for the 1.2 KB answer one encoder (miniz_oxide
+//! or zlib) wrote a fixed-Huffman stream and the other a dynamic one (2026-12-03 review, RUST-ZL-10).
+//! Methods:
 //!
-//! - `gunzip`: the engine's path (`mtproto_core::tl::mtproto::gunzip`, flate2 `GzDecoder` read in
-//!   16 KB chunks into a buffer sized from the gzip trailer);
+//! - `gunzip`: the engine's path (`mtproto_core::tl::mtproto::gunzip`: its own gzip header parser, one
+//!   inflate call into the declared size plus 258 bytes, then the CRC-32 and size checks);
 //! - `inflate`: the raw deflate stream inflated in one call into an exact-size buffer (the floor
 //!   for this inflater);
-//! - `crc32`: the CRC-32 `GzDecoder` computes over the output;
+//! - `crc32`: the CRC-32 `gunzip` computes over the output (flate2's `Crc`, crc32fast);
 //! - `gzip`: the engine's request compression (`mtproto_core::tl::mtproto::gzip`, default level),
 //!   per byte of input.
 //!
@@ -23,6 +27,7 @@
 //! each timing every case for `--seconds` of thread CPU time, and prints median (best).
 
 use std::io::BufRead;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use flate2::{Crc, Decompress, FlushDecompress};
@@ -440,8 +445,14 @@ pub struct Case {
     pub packed: Vec<u8>,
 }
 
-pub fn cases() -> Vec<Case> {
-    let raw: Vec<(&'static str, Vec<u8>)> = vec![
+/// Where `run` puts the packed cases for its `gzip-child` processes: a directory with one
+/// `<case>.gz` per case, packed once by the orchestrating build. A child reads its inputs from there,
+/// so every build decodes the same streams; a child built before this existed ignores the variable
+/// and packs its own (as all did until 2026-12-03).
+const INPUTS_ENV: &str = "MTPROTO_BENCH_GZIP_INPUTS";
+
+fn payloads() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
         ("messages-20", messages(11, 20)),
         ("messages-100", messages(12, 100)),
         ("dialogs-50k", dialogs(13, 50 * 1024)),
@@ -450,8 +461,23 @@ pub fn cases() -> Vec<Case> {
         ("difference-2m", dialogs(16, 2 * 1024 * 1024)),
         ("small-1k", messages(17, 4)),
         ("langpack-300k", langpack(18, 300 * 1024)),
-    ];
-    raw.into_iter().map(|(name, raw)| Case { name, packed: gzip(&raw), raw }).collect()
+    ]
+}
+
+/// The cases, packed by this build's `gzip`.
+pub fn cases() -> Vec<Case> {
+    payloads().into_iter().map(|(name, raw)| Case { name, packed: gzip(&raw), raw }).collect()
+}
+
+/// The cases with the streams in `inputs` (`INPUTS_ENV`) where there is one, else packed here.
+fn cases_from(inputs: Option<&Path>) -> Vec<Case> {
+    payloads()
+        .into_iter()
+        .map(|(name, raw)| {
+            let shared = inputs.and_then(|dir| std::fs::read(dir.join(format!("{name}.gz"))).ok());
+            Case { name, packed: shared.unwrap_or_else(|| gzip(&raw)), raw }
+        })
+        .collect()
 }
 
 /// The raw deflate stream inside a gzip member written by flate2 (10-byte header, no name or
@@ -509,7 +535,8 @@ pub fn child(arguments: &[String]) {
             other => panic!("unknown argument {other}"),
         }
     }
-    for case in cases() {
+    let inputs = std::env::var_os(INPUTS_ENV).map(std::path::PathBuf::from);
+    for case in cases_from(inputs.as_deref()) {
         let unpacked = gunzip(&case.packed, MAX_UNPACKED_SIZE).expect("gunzip");
         assert!(unpacked == case.raw, "{}: gunzip does not give back the payload", case.name);
         assert!(inflate_raw(&case.packed, case.raw.len()) == case.raw, "{}: raw inflate differs", case.name);
@@ -585,6 +612,12 @@ pub fn run(arguments: &[String], own_path: &str) {
     if clients.is_empty() {
         clients.push(("rust".into(), own_path.to_string()));
     }
+    let inputs = std::env::temp_dir().join(format!("mtproto-bench-gzip-{}", std::process::id()));
+    std::fs::create_dir_all(&inputs).expect("gzip inputs directory");
+    for case in cases() {
+        std::fs::write(inputs.join(format!("{}.gz", case.name)), &case.packed).expect("gzip input");
+    }
+    eprintln!("gzip inputs packed once by {own_path}, shared with every build through {INPUTS_ENV}");
     let mut samples: Vec<Sample> = Vec::new();
     for round in 0..rounds {
         let mut order: Vec<&(String, String)> = clients.iter().collect();
@@ -595,6 +628,7 @@ pub fn run(arguments: &[String], own_path: &str) {
             eprintln!("gzip round {} — {label}", round + 1);
             let mut child = Command::new(path)
                 .args(["gzip-child", "--seconds", &seconds.to_string()])
+                .env(INPUTS_ENV, &inputs)
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("gzip-child");
@@ -622,6 +656,7 @@ pub fn run(arguments: &[String], own_path: &str) {
             assert!(status.success(), "gzip-child failed: {status}");
         }
     }
+    let _ = std::fs::remove_dir_all(&inputs);
     let table = summary(&samples, rounds);
     println!("{table}");
     if let Some(path) = out {

@@ -3843,7 +3843,10 @@ impl Session {
 
         if !query_messages.is_empty() {
             // The queries make the session wait for answers: whether a ping rides along follows the round-trip-grade
-            // liveness that starts now, so the first query after idling takes one.
+            // liveness that starts now. The online main session's first query after idling takes one; on the others
+            // `refresh_busy` counts the start of waiting as a read, so one rides along only when the last ping is older
+            // than half the server's ping interval (about 35 s for a worker), however long the idle; else the next ping
+            // follows the ping-may delay later (review 2026-12-03, RUST-PC-09).
             self.refresh_busy(now);
         }
         let mut ping_msg_id = 0;

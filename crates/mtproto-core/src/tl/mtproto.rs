@@ -693,7 +693,8 @@ fn gzip_body_start(data: &[u8]) -> Option<usize> {
 
 /// Output room past the declared size. zlib's `inflate_fast` (and zlib-rs's, and miniz_oxide's fast
 /// loop) runs only while a whole match (258 bytes) fits; in an exact-size buffer the last 258 bytes
-/// take the slow path, which made a 1 KB answer cost 45% more instructions with Apple's zlib.
+/// take the slow path: with Apple's zlib a 1 KB answer then cost 75% more instructions than with this
+/// room (45% more than the streaming decoder this one replaced; 2026-12-03 review, RUST-ZL-11).
 const INFLATE_TAIL_ROOM: usize = 258;
 
 /// The first gzip member, inflated in one call straight into `output` (with no chunk buffer, no input
