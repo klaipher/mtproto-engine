@@ -449,55 +449,167 @@ fn silent_connection_is_cut_by_the_probe_long_before_the_read_timeout() {
     assert!(h.now.mono - since <= timeout + 0.25, "cut {:.2} s after the ping", h.now.mono - since);
 }
 
-/// A backlog too small to drain a little at a time (a ping and its acks leave the kernel at once, when the
-/// peer's TCP ACK comes back with the pong) is not sampled on a timer of its own: on a link with a 300 ms
-/// round trip that cost a wake-up or two per ping. The turn the probe's deadline wakes the thread for
-/// samples it before the probe acts, so a path that still holds the bytes is cut on time and one that
-/// took them is not. A larger backlog, which may drain a little at a time (an upload), is still sampled.
-#[test]
-fn a_small_backlog_is_sampled_when_the_probe_is_due_not_on_a_timer_of_its_own() {
+/// A session that has answered and measured a steady `rtt` s round trip, idle long enough that its next
+/// query takes a ping along.
+fn harness_with_rtt(rtt: f64) -> Harness {
     let mut h = Harness::new();
-    let since = busy_with_unanswered_ping(&mut h);
+    for packet in h.flush_all() {
+        h.answer_pings(&packet);
+    }
+    h.events();
+    for _ in 0..20 {
+        h.session.note_rtt_sample(rtt);
+    }
+    h.advance(40.0);
+    h
+}
+
+/// What a ping met on a link: the probe timeout, when the probe cut the connection (seconds after the
+/// ping), if it did, and how many times the thread woke before the pong or the cut.
+struct LinkRun {
+    timeout: f64,
+    cut_after: Option<f64>,
+    wakes: usize,
+}
+
+/// A ping waits for its pong on a link with a steady `rtt` s round trip. The kernel send queue holds
+/// `backlog(t)` bytes `t` s after the ping (TCP ACKs free them). The thread wakes when the session asks
+/// (`poll_timeout`) and at `turns` s after the ping (other traffic on the thread), and samples the queue
+/// before the session's timers run and after its flush, as `SessionRuntime::drive` does. The pong arrives
+/// `pong_after` s after the ping, or never.
+fn ping_on_a_link(rtt: f64, backlog: impl Fn(f64) -> usize, turns: &[f64], pong_after: Option<f64>) -> LinkRun {
+    let mut h = harness_with_rtt(rtt);
     let timeout = h.session.probe_timeout();
-    h.session.note_outbound_backlog(Some(300), h.now);
-    let first = h.session.poll_timeout(h.now).unwrap();
-    assert!(first > h.now.mono + BACKLOG_SAMPLE_INTERVAL, "no wake-up just to sample 300 bytes");
-    let mut turns = 0;
-    let outcome = loop {
-        turns += 1;
-        assert!(turns < 1000, "the session asks to be woken at {:.3} again and again", h.now.mono - since);
-        let at = h.session.poll_timeout(h.now).unwrap();
-        h.advance((at - h.now.mono).max(0.001));
-        h.session.note_outbound_backlog(Some(300), h.now);
-        match h.session.handle_timeout(h.now) {
-            Ok(()) => assert!(h.now.mono - since < 10.0),
-            Err(error) => break error,
+    h.session.send(QueryId(1), query_body(1), QueryOptions::default(), h.now);
+    let packets = h.flush_all();
+    let since = h.session.unanswered_ping_since().expect("a ping went out with the query");
+    let queued = backlog(h.now.mono - since);
+    h.session.note_outbound_backlog(Some(queued), h.now);
+    let pong_at = pong_after.map_or(f64::INFINITY, |after| since + after);
+    let mut turns: Vec<f64> = turns.iter().map(|after| since + after).collect();
+    let mut wakes = 0;
+    loop {
+        let mut next = h.session.poll_timeout(h.now).unwrap_or(f64::INFINITY);
+        turns.retain(|&at| at > h.now.mono);
+        if let Some(&at) = turns.first()
+            && at < next
+        {
+            next = at;
+        }
+        if next >= pong_at {
+            h.advance(pong_at - h.now.mono);
+            for packet in &packets {
+                h.answer_pings(packet);
+            }
+            return LinkRun { timeout, cut_after: None, wakes };
+        }
+        assert!(next - since < 30.0, "the session sleeps through the probe");
+        h.advance((next - h.now.mono).max(0.001));
+        wakes += 1;
+        let queued = backlog(h.now.mono - since);
+        h.session.note_outbound_backlog(Some(queued), h.now);
+        if let Err(error) = h.session.handle_timeout(h.now) {
+            assert_eq!(error, SessionError::ProbeTimeout);
+            return LinkRun { timeout, cut_after: Some(h.now.mono - since), wakes };
         }
         while h.session.poll_transmit(h.now, &mut h.rng).is_some() {}
-    };
-    assert!(turns < 10, "woken {turns} times before the cut");
-    assert_eq!(outcome, SessionError::ProbeTimeout, "the bytes never left: a dead path");
-    assert!(h.now.mono - since <= timeout + 0.25, "cut {:.2} s after the ping", h.now.mono - since);
+        if h.session.wants_outbound_backlog() {
+            let queued = backlog(h.now.mono - since);
+            h.session.note_outbound_backlog(Some(queued), h.now);
+        }
+    }
+}
 
-    let mut h = Harness::new();
-    busy_with_unanswered_ping(&mut h);
+/// While a ping waits, a small backlog (a ping and its acks) is sampled only once the pong is late by the
+/// round trips measured so far (`1.5 × rtt_peak` or `rtt + 4 × rttvar`, the probe timeout less 0.25 s): a
+/// pong on time ends the wait first, so on a 300-600 ms link the samples cost a wake-up or two per ping for
+/// nothing. A backlog that never leaves is still cut a probe timeout after the ping. A backlog of
+/// `BACKLOG_SAMPLE_MIN_BYTES` or more (an upload drains a little at a time), and any backlog before the
+/// first round trip is measured, is sampled every 0.25 s from the start.
+#[test]
+fn a_small_backlog_is_sampled_once_the_pong_is_late() {
+    let stuck = ping_on_a_link(0.3, |_| 300, &[], None);
+    let cut = stuck.cut_after.expect("the bytes never left: a dead path");
+    assert!(cut <= stuck.timeout + 0.01, "cut {cut:.3} s after the ping, probe timeout {:.3} s", stuck.timeout);
+    assert!(stuck.wakes <= 5, "woken {} times before the cut", stuck.wakes);
+
+    let mut h = harness_with_rtt(0.3);
+    let since = busy_with_unanswered_ping(&mut h);
     h.session.note_outbound_backlog(Some(300), h.now);
-    let cut_at = h.session.probe_deadline().unwrap();
-    let first = h.session.poll_timeout(h.now).unwrap();
-    h.advance(first - h.now.mono);
-    h.session.note_outbound_backlog(Some(0), h.now);
-    assert_eq!(h.session.handle_timeout(h.now), Ok(()), "the bytes left since the last sample: the path is alive");
+    let first = h.session.poll_timeout(h.now).unwrap() - since;
     assert!(
-        (h.session.probe_deadline().unwrap() - cut_at - BACKLOG_SAMPLE_INTERVAL).abs() < 1e-9,
-        "a drain seen late is dated where the 0.25 s timer would have seen it first, not when it was seen: a server whose \
-         kernel takes the bytes and never answers is still cut a probe timeout after that"
+        (0.45 - 1e-9..=0.46).contains(&first),
+        "first sample {first:.3} s after the ping, the pong is late at 0.45 s"
     );
-
-    let mut h = Harness::new();
-    busy_with_unanswered_ping(&mut h);
     h.session.note_outbound_backlog(Some(BACKLOG_SAMPLE_MIN_BYTES), h.now);
     let deadline = h.session.poll_timeout(h.now).unwrap();
     assert!(deadline <= h.now.mono + BACKLOG_SAMPLE_INTERVAL + 0.01, "a larger backlog is sampled as it drains");
+
+    let mut h = Harness::new();
+    busy_with_unanswered_ping(&mut h);
+    h.session.note_outbound_backlog(Some(300), h.now);
+    let deadline = h.session.poll_timeout(h.now).unwrap();
+    assert!(
+        deadline <= h.now.mono + BACKLOG_SAMPLE_INTERVAL + 0.01,
+        "no round trip measured yet: sampled from the start"
+    );
+}
+
+/// L08 cuts a connection whose kernel send queue has not drained for a probe timeout. On a slow link a
+/// ping's few bytes stay queued until the TCP ACK one round trip later, and its pong may come well after
+/// that (a latency spike, uplink bufferbloat). However late a sample sees the drain, the probe gives the
+/// pong a probe timeout after it, and a far end that took the bytes and never answers is still cut soon
+/// after that. A pong on time costs no wake-up.
+#[test]
+fn a_late_pong_on_a_slow_link_gets_a_probe_timeout_after_the_drain() {
+    let rtt = 0.6;
+    let acked = |after: f64| if after < rtt { 120 } else { 0 };
+    let on_time = ping_on_a_link(rtt, acked, &[], Some(rtt));
+    assert_eq!(on_time.cut_after, None);
+    assert_eq!(on_time.wakes, 0, "a pong on time costs no wake-up");
+    for turns in [&[][..], &[rtt][..]] {
+        for pong_after in [1.2, 1.5, 1.7] {
+            let run = ping_on_a_link(rtt, acked, turns, Some(pong_after));
+            assert_eq!(
+                run.cut_after, None,
+                "pong {pong_after} s after the ping, turns at {turns:?}, probe timeout {:.3} s",
+                run.timeout
+            );
+        }
+        let silent = ping_on_a_link(rtt, acked, turns, None);
+        let cut = silent.cut_after.expect("a far end that took the bytes and never answers is cut");
+        assert!(
+            cut >= rtt + silent.timeout,
+            "turns at {turns:?}: cut {:.3} s after the drain, the probe timeout is {:.3} s",
+            cut - rtt,
+            silent.timeout
+        );
+        assert!(cut <= rtt + silent.timeout + 0.5, "turns at {turns:?}: cut only {cut:.3} s after the ping");
+    }
+}
+
+/// On a degraded uplink a few KB (a request, a resent backlog, an upload's last part) leave the kernel in
+/// TCP ACK steps half a second apart. Each step is progress, as with a larger backlog: the probe cuts the
+/// connection only once the queue has stopped draining for a probe timeout.
+#[test]
+fn a_small_backlog_that_drains_in_steps_is_progress() {
+    let steps = |after: f64| match after {
+        after if after < 0.9 => 12_000,
+        after if after < 1.6 => 6_000,
+        after if after < 2.1 => 3_000,
+        _ => 0,
+    };
+    let run = ping_on_a_link(0.3, steps, &[], Some(2.4));
+    assert_eq!(run.cut_after, None, "cut while the queue was draining, probe timeout {:.3} s", run.timeout);
+    let silent = ping_on_a_link(0.3, steps, &[], None);
+    let cut = silent.cut_after.expect("a far end that took the bytes and never answers is cut");
+    assert!(
+        cut >= 2.1 + silent.timeout,
+        "cut {:.3} s after the queue drained, the probe timeout is {:.3} s",
+        cut - 2.1,
+        silent.timeout
+    );
+    assert!(cut <= 2.1 + silent.timeout + 0.5, "cut only {cut:.3} s after the ping");
 }
 
 /// On a turn its thread is awake for anyway, a session sends what it would soon wake the thread up for on

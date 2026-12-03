@@ -61,11 +61,12 @@ pub const PROBE_TIMEOUT_MAX: f64 = 8.0;
 pub const PROBE_TIMEOUT_INITIAL: f64 = 4.0;
 pub const PROBE_BACKOFF_MAX: f64 = 4.0;
 pub const BACKLOG_SAMPLE_INTERVAL: f64 = 0.25;
-/// The kernel send queue is sampled every `BACKLOG_SAMPLE_INTERVAL` while a ping waits for its pong only
-/// when it held this much at the last sample and had not drained yet in this wait: a larger backlog may
-/// drain a little at a time (an upload). A smaller one (a ping and its acks) leaves in one round trip, so
-/// periodic samples only woke the thread a few times per ping on a slow link; the turn the probe's own
-/// deadline wakes the thread for samples it before the probe acts (`SessionRuntime::drive`).
+/// While a ping waits for its pong and the kernel send queue has not drained in this wait, it is sampled
+/// every `BACKLOG_SAMPLE_INTERVAL` from the start when it held this much at the last sample: a larger
+/// backlog may drain a little at a time (an upload). A smaller one (a ping and its acks) is sampled only
+/// once the pong is late (`Session::pong_late_after`): a pong on time ends the wait first, so earlier
+/// samples only woke the thread a time or two per ping on a 300-600 ms link. A change is dated when a
+/// sample sees it, never earlier, so the probe still waits a probe timeout after the drain (L08).
 pub const BACKLOG_SAMPLE_MIN_BYTES: usize = 16 * 1024;
 pub const DROPPED_ANSWER_LIMIT: usize = 8 * 1024 * 1024;
 pub const DROPPED_ANSWER_WINDOW: f64 = 10.0;
@@ -1243,10 +1244,30 @@ impl Session {
         let base = if self.rtt == 0.0 {
             PROBE_TIMEOUT_INITIAL
         } else {
-            ((self.rtt + 4.0 * self.rtt_var).max(self.rtt_peak * 1.5) + 0.25)
-                .clamp(PROBE_TIMEOUT_MIN, PROBE_TIMEOUT_MAX)
+            (self.pong_late_after() + 0.25).clamp(PROBE_TIMEOUT_MIN, PROBE_TIMEOUT_MAX)
         };
         base * self.probe_backoff
+    }
+
+    /// How long after a ping its pong is late by the round trips measured so far, 0 before the first: the
+    /// probe timeout is this and a quarter of a second more.
+    fn pong_late_after(&self) -> f64 {
+        if self.rtt == 0.0 { 0.0 } else { (self.rtt + 4.0 * self.rtt_var).max(self.rtt_peak * 1.5) }
+    }
+
+    /// When the kernel send queue is next sampled on a timer of its own while a ping waits for its pong (W03):
+    /// every `BACKLOG_SAMPLE_INTERVAL` until it has drained in this wait, for a backlog under
+    /// `BACKLOG_SAMPLE_MIN_BYTES` only once the pong is late. A drain is dated when a sample sees it, so
+    /// fewer samples only ever move the probe's deadline later.
+    fn next_backlog_sample_at(&self) -> Option<f64> {
+        if self.probe_drained {
+            return None;
+        }
+        let next = self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL;
+        if self.outbound_backlog? >= BACKLOG_SAMPLE_MIN_BYTES {
+            return Some(next);
+        }
+        Some(next.max(self.unanswered_ping_since()? + self.pong_late_after()))
     }
 
     pub fn unanswered_ping_since(&self) -> Option<f64> {
@@ -1259,10 +1280,6 @@ impl Session {
 
     pub fn note_outbound_backlog(&mut self, backlog: Option<usize>, now: Now) {
         let episode = self.unanswered_ping_since();
-        // A backlog under BACKLOG_SAMPLE_MIN_BYTES has no sampling timer, so a change may be seen late: it is
-        // dated where the 0.25 s timer would have seen it first, so the probe still cuts a path whose far end
-        // takes the bytes and never answers a probe timeout after that, not a timeout after the late sample.
-        let seen = now.mono.min(self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL);
         if episode != self.probe_episode {
             self.probe_episode = episode;
             self.probe_drained = backlog == Some(0);
@@ -1271,9 +1288,9 @@ impl Session {
             match (self.outbound_backlog, backlog) {
                 (_, Some(0)) => {
                     self.probe_drained = true;
-                    self.outbound_progress_at = seen;
+                    self.outbound_progress_at = now.mono;
                 }
-                (Some(previous), Some(current)) if current < previous => self.outbound_progress_at = seen,
+                (Some(previous), Some(current)) if current < previous => self.outbound_progress_at = now.mono,
                 (None, Some(_)) => self.outbound_progress_at = now.mono,
                 _ => {}
             }
@@ -3140,8 +3157,8 @@ impl Session {
         }
         if let Some(at) = self.probe_deadline() {
             deadline = deadline.min((at + 0.002).max(self.probe_held_until(now)));
-            if !self.probe_drained && self.outbound_backlog.is_some_and(|backlog| backlog >= BACKLOG_SAMPLE_MIN_BYTES) {
-                deadline = deadline.min(self.backlog_sampled_at + BACKLOG_SAMPLE_INTERVAL);
+            if let Some(sample_at) = self.next_backlog_sample_at() {
+                deadline = deadline.min(sample_at);
             }
         }
         for (request_id, request) in &self.service_requests {
