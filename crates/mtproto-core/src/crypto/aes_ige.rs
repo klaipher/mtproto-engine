@@ -385,6 +385,13 @@ mod tests {
                     decryptor.decrypt(input, output).unwrap();
                 }
                 assert_eq!(out, answer, "pieces of {piece}");
+                // In place, in pieces: the chaining blocks are written back after every piece.
+                let mut decryptor = make(&key, &iv);
+                let mut data = encrypted.clone();
+                for chunk in data.chunks_mut(piece) {
+                    decryptor.decrypt_in_place(chunk);
+                }
+                assert_eq!(data, answer, "in place, pieces of {piece}");
             }
         }
     }
@@ -421,6 +428,12 @@ mod tests {
                 decryptor.decrypt(&cipher[..cut], &mut out[..cut]).unwrap();
                 decryptor.decrypt(&cipher[cut..], &mut out[cut..]).unwrap();
                 assert_eq!(out, plain, "decrypt into another buffer, cut at {cut} of {blocks} blocks");
+                let mut decryptor = make(&key, &iv);
+                let mut data = cipher.clone();
+                let (head, tail) = data.split_at_mut(cut);
+                decryptor.decrypt_in_place(head);
+                decryptor.decrypt_in_place(tail);
+                assert_eq!(data, plain, "decrypt in place, cut at {cut} of {blocks} blocks");
             }
         }
     }

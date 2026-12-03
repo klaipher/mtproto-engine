@@ -63,6 +63,10 @@ otool -arch arm64 -tV "$BIN" | awk '
 aes=$(grep -E ' (aese|aesd) .*12mtproto_core' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
 # AES-CTR (the obfuscated transports) is the `aes` crate's code inlined into mtproto_core's
 # crypto::aes_ctr and transport functions; without `--cfg aes_armv8` it is the software fixslice there.
+# The count goes by symbol names. With fat LTO, AesCtr::apply may also be inlined into a function of
+# mtproto_engine (the connection's read and write paths), and then this counts 0 in AES-CTR with the cfg
+# in place: a false FAIL, never a false ok. Before blaming the cfg, look for aese in symbols with
+# 13mtproto_engine (`grep -E ' aese .*13mtproto_engine' "$COUNTS"` with the trap removed).
 ctr=$(grep -E ' aese .*12mtproto_core.*(7aes_ctr|9transport)' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
 if [ "$aes" -gt 0 ] && [ "$ctr" -gt 0 ]; then
     echo "ok: $aes ARMv8 AES instructions in mtproto_core, $ctr of them in AES-CTR (the aes crate)"

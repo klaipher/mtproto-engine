@@ -8,7 +8,9 @@ This directory is its own workspace, so the main workspace, its lockfile and its
 # seed corpora (valid service messages naming live msg_ids, valid handshake answers, HTTP/WS streams)
 cargo +nightly run --manifest-path fuzz/Cargo.toml --features seeds --bin write-seeds
 
-# one target, 15 minutes, no sanitizer (the crates forbid unsafe code; ASan only slows them down)
+# one target, 15 minutes, no sanitizer (fuzz input reaches no unsafe code but mtproto-core's crypto::aes_armv8,
+# register-only AES intrinsics over references; mtproto-engine's few libc calls never see it; ASan only slows
+# them down)
 RUSTFLAGS="--cfg aes_armv8" cargo +nightly fuzz run -O --debug-assertions -s none session -- \
     -dict=fuzz/dict/mtproto.dict -max_total_time=900 -max_len=16384 -timeout=10 -rss_limit_mb=2048
 
