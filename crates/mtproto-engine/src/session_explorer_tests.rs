@@ -1022,6 +1022,17 @@ enum Violation {
         id: u64,
         opened: String,
     },
+    /// A session without a link did work when driven before the deadline it announced, with no command, packet or
+    /// lookup in between (`what` changed). Its thread sleeps until that deadline (`worker::poll_wait`, W02), so the
+    /// work would wait for some other wake-up, up to an hour. `known`: a class already recorded (`known_class`).
+    Unannounced {
+        session: usize,
+        at: f64,
+        deadline: Option<f64>,
+        what: String,
+        state: String,
+        known: Option<&'static str>,
+    },
 }
 
 impl Violation {
@@ -1036,6 +1047,7 @@ impl Violation {
             Violation::AfterFinish { .. } => "after-finish",
             Violation::Churn { .. } => "churn",
             Violation::LeadInterfered { .. } => "lead-interfered",
+            Violation::Unannounced { .. } => "unannounced",
         }
     }
 
@@ -1094,9 +1106,23 @@ pub(super) struct Outcome {
     logs: Vec<String>,
     /// Launch gates checked, and exempt.
     leads: (usize, usize),
+    /// Drives of a session without a link before its deadline that were checked for unannounced work.
+    quiet_checks: usize,
 }
 
 type SpinTrack = (usize, Option<(Instant, f64)>, u64, bool);
+
+/// `check_unannounced` looks at drives this much or more before the deadline: a step due at the deadline itself may
+/// run a rounding error earlier (`at - now >= idle` against `now >= at + idle`).
+const UNANNOUNCED_SLACK: f64 = 0.001;
+
+/// What a session without a link announced at the end of a turn (`Runner::check_unannounced`): its next deadline
+/// (None: nothing due) and the state its work would change.
+#[derive(Clone, Debug)]
+struct Promise {
+    deadline: Option<f64>,
+    work: Vec<String>,
+}
 
 struct Runner<'a> {
     plan: &'a Plan,
@@ -1146,6 +1172,12 @@ struct Runner<'a> {
     leads: BTreeMap<usize, u64>,
     /// Lead gates checked, and exempt (opened by the timeout or with no lead).
     lead_counts: (usize, usize),
+    /// Per session: what it announced at the end of the last turn while it held no link (None while it held one).
+    promises: Vec<Option<Promise>>,
+    /// Sessions already reported as `Unannounced`, apart for a known class.
+    unannounced: BTreeSet<(usize, bool)>,
+    /// Turns that checked a session without a link driven before its deadline.
+    quiet_checks: usize,
 }
 
 /// `Runner::leads`: the next request a lead-awaiting session sends is its lead (one below: the plain request ahead of it
@@ -1236,6 +1268,9 @@ impl<'a> Runner<'a> {
             uploads: Arc::new(Uploads::default()),
             leads: BTreeMap::new(),
             lead_counts: (0, 0),
+            promises: Vec::new(),
+            unannounced: BTreeSet::new(),
+            quiet_checks: 0,
         };
         let now = runner.now();
         for (index, session_plan) in plan.sessions.iter().enumerate() {
@@ -1291,6 +1326,7 @@ impl<'a> Runner<'a> {
         self.spin.push((0, None, 0, false));
         self.immediate.push(0);
         self.logical.push(logical);
+        self.promises.push(None);
         index
     }
 
@@ -1694,13 +1730,18 @@ impl<'a> Runner<'a> {
     }
 
     /// The host's side: bookkeeping of requests, and the answers a host gives to what the engine asks.
-    fn host_events(&mut self, counts: &mut [u64]) {
+    /// Hands the sessions' events to the host; `counts` counts them per session, `work` all but usage reports
+    /// (which ride on any turn, W01).
+    fn host_events(&mut self, counts: &mut [u64], work: &mut [Vec<String>]) {
         let events = std::mem::take(&mut *self.recorder.events.lock().unwrap());
         let now = self.now();
         let at = now.mono - self.start_mono;
         for (handle, event) in events {
             let s = handle.0 as usize - 1;
             counts[s] += 1;
+            if !matches!(event, EngineEvent::NetworkUsage { .. }) {
+                work[s].push(format!("{event:?}").chars().take(120).collect());
+            }
             match event {
                 EngineEvent::Rpc(RpcEvent::Completed { id, .. }) => {
                     self.finish(s, id.0, ReqState::Done, "completed", at)
@@ -1985,17 +2026,20 @@ impl<'a> Runner<'a> {
                 self.more_readable.push_back(s);
             }
         }
+        let mut commanded = false;
         while schedule.front().is_some_and(|(at, _)| self.start_mono + self.schedule_offset + at <= now.mono) {
             let (at, event) = schedule.pop_front().expect("front");
             if at >= self.heal_at && self.heal_started.is_none() {
                 self.heal_started = Some(now.mono);
             }
             self.apply(&event);
+            commanded = true;
         }
         self.actions.sort_by(|a, b| a.0.total_cmp(&b.0));
         while self.actions.first().is_some_and(|(at, _)| *at <= now.mono) {
             let (_, action) = self.actions.remove(0);
             self.perform(action);
+            commanded = true;
         }
         touched.resize(self.sessions.len(), false);
         self.dns.now = now.mono;
@@ -2008,6 +2052,7 @@ impl<'a> Runner<'a> {
                 true
             }
         });
+        commanded |= !delivered.is_empty();
         for (host, port) in delivered {
             let waiting =
                 self.dns.in_flight.remove(&(host.clone(), port)).map(|(waiting, _)| waiting).unwrap_or_default();
@@ -2016,14 +2061,123 @@ impl<'a> Runner<'a> {
                 self.sessions[handle.0 as usize - 1].on_resolved(&host, port, addresses.clone(), now);
             }
         }
+        self.promises.resize(self.sessions.len(), None);
+        let generation = self.hints.generation();
+        let checked: Vec<bool> = (0..self.sessions.len())
+            .map(|s| {
+                !commanded
+                    && !touched[s]
+                    && self.promises[s]
+                        .as_ref()
+                        .is_some_and(|promise| promise.deadline.is_none_or(|at| now.mono < at - UNANNOUNCED_SLACK))
+            })
+            .collect();
         for s in 0..self.sessions.len() {
             let registry = self.poll.registry();
             self.sessions[s].drive(registry, now, &mut self.dns, &config, &self.callbacks, &mut self.rng);
         }
         let mut counts = vec![0u64; self.sessions.len()];
-        self.host_events(&mut counts);
+        let mut work = vec![Vec::new(); self.sessions.len()];
+        self.host_events(&mut counts, &mut work);
+        // Another session's drive this turn may have moved what the sessions share (which transports get
+        // through): a signal from elsewhere, not a step the session's own clock owed.
+        if self.hints.generation() == generation {
+            self.check_unannounced(now, &checked, &work);
+        }
         self.check_spins(now, &counts, &touched);
         self.check_churn(now);
+        self.note_promises(now);
+    }
+
+    /// The state a session's own work changes, labelled (usage reports left out: they ride on any turn, W01).
+    fn work_state(&self, s: usize) -> Vec<String> {
+        let session = &self.sessions[s];
+        let mut state = vec![
+            format!("link {}", session.holds_link()),
+            format!(
+                "connection {:?}",
+                session.connection.as_ref().map(|c| (c.bytes_in, c.bytes_out, c.is_established()))
+            ),
+            format!("racer {:?}", session.racer.as_ref().map(|c| (c.bytes_in, c.bytes_out))),
+            format!("handshake {}", session.handshake.is_some()),
+            format!("rpc {:?}", session.rpc.as_ref().map(|rpc| (rpc.session().auth_key_id(), rpc.request_count()))),
+            format!("queued {} pending_plain {}", session.queued.len(), session.pending_plain.len()),
+            format!("probe {:?}", session.auto.probe_token().map(|token| token.0)),
+        ];
+        if let Some(http) = &session.http {
+            for conn in &http.conns {
+                state.push(format!(
+                    "http conn {} {} {} {} {}",
+                    conn.token().0,
+                    conn.bytes_in,
+                    conn.bytes_out,
+                    conn.is_ready(),
+                    conn.in_flight_len()
+                ));
+            }
+        }
+        state
+    }
+
+    /// W02's contract: a thread whose sessions hold no link sleeps until their nearest deadline (an hour at
+    /// most), so a session without a link must announce every step its own clock brings. Each turn drives every
+    /// session (at least once a simulated second), so a session without a link driven before the deadline it
+    /// announced, with no command, packet or lookup in between, must neither change its state nor tell the
+    /// host anything but usage.
+    fn check_unannounced(&mut self, now: Now, checked: &[bool], work: &[Vec<String>]) {
+        for (s, (&check, events)) in checked.iter().zip(work).enumerate() {
+            if !check {
+                continue;
+            }
+            self.quiet_checks += 1;
+            let Some(promise) = self.promises[s].clone() else {
+                continue;
+            };
+            let state = self.work_state(s);
+            let changed: Vec<String> = promise
+                .work
+                .iter()
+                .zip(&state)
+                .filter(|(before, after)| before != after)
+                .map(|(before, after)| format!("{before} -> {after}"))
+                .chain(events.iter().map(|event| format!("event {event}")))
+                .collect();
+            if changed.is_empty() && promise.work.len() == state.len() {
+                continue;
+            }
+            // Known, open (2026-12-03, RUST-WK-R4 follow-up): an Auto session between TCP attempts, its TCP failed
+            // `AUTO_HTTP_AFTER_FAILURES` times or more, starts its next HTTP probe round on the first drive after
+            // `probe_retry_at`, but `auto_deadline` announces `probe_retry_at` only while a silent connection is
+            // open. Without one its thread wakes at the next TCP attempt (`next_attempt_at`) instead, up to the
+            // TCP backoff later. Not changed here: announcing it adds a wake-up per probe round on a network that
+            // blocks TCP (an owner decision, battery against fallback latency).
+            let session = &self.sessions[s];
+            let known = (session.connection.is_none()
+                && session.failures >= super::http::AUTO_HTTP_AFTER_FAILURES
+                && !session.auto.probes.is_empty()
+                && changed.iter().all(|change| change.starts_with("link ") || change.starts_with("probe ")))
+            .then_some("auto-probe-retry-between-tcp-attempts");
+            if self.unannounced.insert((s, known.is_some())) {
+                let at = now.mono - self.start_mono;
+                let deadline = promise.deadline.map(|deadline| deadline - now.mono);
+                let what = if changed.is_empty() { "http connections".to_string() } else { changed.join("; ") };
+                let state = self.describe(s, now);
+                self.violations.push(Violation::Unannounced { session: s, at, deadline, what, state, known });
+            }
+        }
+    }
+
+    /// What each session without a link announces after this turn (`check_unannounced`).
+    fn note_promises(&mut self, now: Now) {
+        let config = self.config.clone();
+        for s in 0..self.sessions.len() {
+            self.promises[s] = if self.sessions[s].holds_link() {
+                None
+            } else {
+                let deadline = self.sessions[s].next_deadline(now, &config);
+                Some(Promise { deadline, work: self.work_state(s) })
+            };
+        }
     }
 
     fn check_spins(&mut self, now: Now, counts: &[u64], touched: &[bool]) {
@@ -2333,6 +2487,7 @@ impl<'a> Runner<'a> {
             immediate: self.immediate,
             logs,
             leads: self.lead_counts,
+            quiet_checks: self.quiet_checks,
         }
     }
 }
@@ -2361,14 +2516,18 @@ fn run_plan(plan: &Plan, stop_on: Option<&'static str>) -> Outcome {
             immediate: Vec::new(),
             logs: Vec::new(),
             leads: (0, 0),
+            quiet_checks: 0,
         }
     })
 }
 
-/// The classes this round already reproduced deterministically (tests below); the long run counts them
-/// apart and only shrinks what is new.
-fn known_class(_violation: &Violation) -> Option<&'static str> {
-    None
+/// The classes this round already reproduced deterministically (tests below) or recorded as open; the long run
+/// counts them apart and only shrinks what is new.
+fn known_class(violation: &Violation) -> Option<&'static str> {
+    match violation {
+        Violation::Unannounced { known, .. } => *known,
+        _ => None,
+    }
 }
 
 fn first_kind(outcome: &Outcome) -> Option<&'static str> {
@@ -2502,7 +2661,7 @@ fn describe_plan(plan: &Plan) -> String {
 
 fn describe_outcome(outcome: &Outcome) -> String {
     let mut out = format!(
-        "{} turns ({:?} at once), {:.1} s virtual in {:.1} s real, {} requests ({} completed, {} TEMP_KEY_ROTATED, {} moved), launch gates {} checked {} exempt\n",
+        "{} turns ({:?} at once), {:.1} s virtual in {:.1} s real, {} requests ({} completed, {} TEMP_KEY_ROTATED, {} moved), launch gates {} checked {} exempt, {} quiet drives without a link checked\n",
         outcome.turns,
         outcome.immediate,
         outcome.virtual_time,
@@ -2512,7 +2671,8 @@ fn describe_outcome(outcome: &Outcome) -> String {
         outcome.rotated,
         outcome.moved,
         outcome.leads.0,
-        outcome.leads.1
+        outcome.leads.1,
+        outcome.quiet_checks
     );
     for violation in &outcome.violations {
         out.push_str(&format!("  {violation:?}\n"));

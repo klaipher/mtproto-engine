@@ -27,21 +27,28 @@ fn session_token(token: Token) -> Token {
 /// (`CLOCK_MONOTONIC`) runs on while the device sleeps and kevent's timeout does not, so after a sleep an open
 /// connection's checks run at most this much awake time late.
 const MAX_POLL_WAIT: f64 = 60.0;
+/// The longest a thread without a connection sleeps towards a deadline: at most one wake-up an hour for a
+/// deadline further away (a temporary key's rotation), so that a deadline absurdly far still gives a timeout
+/// kevent takes (it refuses 2^32 - 1 s or more with EINVAL, and `run` would retry every 50 ms).
+const MAX_IDLE_WAIT: f64 = 3600.0;
 const SHRINK_INTERVAL: f64 = 30.0;
 
 /// How long `poll()` may block, given the nearest session deadline: no longer than `MAX_POLL_WAIT` while
-/// a session on the thread holds a connection open; without one, until that deadline however far, and
-/// with nothing due at all, until a command or an event (None). A thread whose sessions were idle used
-/// to wake every minute for nothing; late deadlines of sessions without a connection (a temporary key's
-/// rotation, a probe while offline) cost nothing, as the next command drives them anyway.
+/// a session on the thread holds a connection open; without one, until that deadline but no longer than
+/// `MAX_IDLE_WAIT`, and with nothing due at all, until a command or an event (None). A thread whose
+/// sessions were idle used to wake every minute for nothing; late deadlines of sessions without a
+/// connection (a temporary key's rotation, a probe while offline) cost nothing, as the next command drives
+/// them anyway. A deadline that is not a finite number gets the cap of its kind.
 fn poll_wait(deadline: Option<f64>, now: f64, holds_links: bool) -> Option<Duration> {
-    let wait = match (deadline, holds_links) {
-        (Some(at), true) => (at - now).min(MAX_POLL_WAIT),
-        (None, true) => MAX_POLL_WAIT,
-        (Some(at), false) => at - now,
-        (None, false) => return None,
+    let cap = if holds_links { MAX_POLL_WAIT } else { MAX_IDLE_WAIT };
+    let wait = match deadline {
+        Some(at) if at.is_finite() => (at - now).min(cap),
+        Some(_) => cap,
+        None if holds_links => MAX_POLL_WAIT,
+        None => return None,
     };
-    Some(Duration::try_from_secs_f64(wait.max(0.0)).unwrap_or(Duration::MAX))
+    // `min` and `max` pass over a NaN (a `now` that is not a number), so `wait` is within 0..=cap here.
+    Some(Duration::try_from_secs_f64(wait.max(0.0)).unwrap_or(Duration::from_secs_f64(cap)))
 }
 
 pub enum Command {
@@ -561,8 +568,10 @@ mod tests {
     #[test]
     fn a_thread_without_connections_sleeps_until_its_deadline_or_a_command() {
         let minute = Duration::from_secs_f64(MAX_POLL_WAIT);
+        let hour = Duration::from_secs(3600);
         assert_eq!(poll_wait(None, 100.0, false), None, "nothing due: until a command or an event");
-        assert_eq!(poll_wait(Some(100.0 + 7200.0), 100.0, false), Some(Duration::from_secs(7200)));
+        assert_eq!(poll_wait(Some(100.0 + 1800.0), 100.0, false), Some(Duration::from_secs(1800)));
+        assert_eq!(poll_wait(Some(100.0 + 7200.0), 100.0, false), Some(hour), "a far deadline: an hour at most");
         assert_eq!(poll_wait(Some(99.0), 100.0, false), Some(Duration::ZERO));
         assert_eq!(poll_wait(Some(100.0 + 7200.0), 100.0, true), Some(minute), "a connection is re-checked");
         assert_eq!(poll_wait(None, 100.0, true), Some(minute));
@@ -588,6 +597,24 @@ mod tests {
         sender.send(Command::Create { handle, setup: Box::new(setup) }).unwrap();
         assert!(worker.drain_commands(now));
         assert_eq!(worker.next_wait(now), None, "nor does one whose sessions have nothing to do");
+    }
+
+    /// kevent refuses a timeout of 2^32 - 1 s or more with EINVAL at once (mio passes `Duration::MAX` as
+    /// `tv_sec = i64::MAX`), and `Worker::run` then logs an error and retries every 50 ms: a deadline absurdly far
+    /// or not a number must still give a wait kevent takes, an hour at most without a connection (RUST-WK-R4).
+    #[test]
+    fn a_huge_or_non_finite_deadline_still_gives_a_wait_kevent_takes() {
+        let minute = Duration::from_secs_f64(MAX_POLL_WAIT);
+        let hour = Duration::from_secs(3600);
+        for at in [1e10, 1e300, f64::MAX] {
+            assert_eq!(poll_wait(Some(at), 100.0, false), Some(hour), "{at:e}");
+            assert_eq!(poll_wait(Some(at), 100.0, true), Some(minute), "{at:e}");
+        }
+        for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(poll_wait(Some(at), 100.0, false), Some(hour), "{at}: no usable deadline, the safety wait");
+            assert_eq!(poll_wait(Some(at), 100.0, true), Some(minute), "{at}");
+        }
+        assert_eq!(poll_wait(Some(-f64::MAX), 100.0, false), Some(Duration::ZERO), "long overdue: at once");
     }
 
     #[test]

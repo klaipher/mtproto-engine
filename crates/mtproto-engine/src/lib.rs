@@ -50,9 +50,18 @@ struct WorkerHandle {
 
 impl WorkerHandle {
     fn notify(&self) {
-        if !self.wake_pending.swap(true, Ordering::SeqCst) {
-            let _ = self.waker.wake();
-        }
+        wake_unless_pending(&self.wake_pending, || self.waker.wake());
+    }
+}
+
+/// Wakes a worker unless a wake-up is already on its way (`wake_pending`, cleared by the worker before it
+/// takes its commands). A wake-up that failed is not on its way, so the flag is cleared again and the next
+/// command tries anew: a thread without a connection may otherwise sleep up to `MAX_IDLE_WAIT` (or, with
+/// nothing due, until a wake-up that never comes) before it sees its commands. Before W02 every thread looked
+/// at least once a minute, which hid a lost wake-up.
+fn wake_unless_pending(wake_pending: &AtomicBool, wake: impl FnOnce() -> io::Result<()>) {
+    if !wake_pending.swap(true, Ordering::SeqCst) && wake().is_err() {
+        wake_pending.store(false, Ordering::SeqCst);
     }
 }
 
@@ -385,5 +394,39 @@ impl Drop for EngineInner {
                 let _ = thread.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wake-up that failed is not on its way: the next command must try again. Kept pending, it would stop
+    /// every later wake-up, and the worker would see its commands only at its next deadline, which for a
+    /// thread without a connection may be an hour away, or never (RUST-WK-R4).
+    #[test]
+    fn a_failed_wake_up_does_not_stop_the_next_one() {
+        let pending = AtomicBool::new(false);
+        let mut wakes = 0;
+        wake_unless_pending(&pending, || {
+            wakes += 1;
+            Err(io::Error::other("kevent failed"))
+        });
+        wake_unless_pending(&pending, || {
+            wakes += 1;
+            Ok(())
+        });
+        assert_eq!(wakes, 2, "the command after a failed wake-up wakes the worker again");
+        wake_unless_pending(&pending, || {
+            wakes += 1;
+            Ok(())
+        });
+        assert_eq!(wakes, 2, "one that succeeded is pending until the worker clears it");
+        pending.store(false, Ordering::SeqCst);
+        wake_unless_pending(&pending, || {
+            wakes += 1;
+            Ok(())
+        });
+        assert_eq!(wakes, 3);
     }
 }
