@@ -1,9 +1,14 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
+/// The highest `LIVE` since the last `HeapProbe::start` (only while counting).
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+/// Allocations (`alloc`, `alloc_zeroed`, a `realloc` that grows) and their bytes, while counting.
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
 /// Off in the processes whose cost the bench measures: every allocation on every engine thread would
 /// otherwise update one shared counter, which the app does not.
 static COUNTING: AtomicBool = AtomicBool::new(true);
@@ -12,9 +17,18 @@ pub fn stop_counting() {
     COUNTING.store(false, Ordering::Relaxed);
 }
 
+pub fn start_counting() {
+    COUNTING.store(true, Ordering::Relaxed);
+}
+
 fn count(delta: isize) {
     if COUNTING.load(Ordering::Relaxed) {
-        LIVE.fetch_add(delta, Ordering::Relaxed);
+        let live = LIVE.fetch_add(delta, Ordering::Relaxed) + delta;
+        if delta > 0 {
+            PEAK.fetch_max(live, Ordering::Relaxed);
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATED.fetch_add(delta as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -53,4 +67,35 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 pub fn live_bytes() -> usize {
     LIVE.load(Ordering::Relaxed).max(0) as usize
+}
+
+/// What one stretch of single-threaded code allocated: how many allocations, their bytes, and the
+/// most it held at once above what was live when the probe started. Counting must be on.
+pub struct HeapProbe {
+    live: isize,
+    allocations: u64,
+    allocated: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapUse {
+    pub allocations: u64,
+    pub allocated: u64,
+    pub peak: u64,
+}
+
+impl HeapProbe {
+    pub fn start() -> Self {
+        let live = LIVE.load(Ordering::Relaxed);
+        PEAK.store(live, Ordering::Relaxed);
+        Self { live, allocations: ALLOCATIONS.load(Ordering::Relaxed), allocated: ALLOCATED.load(Ordering::Relaxed) }
+    }
+
+    pub fn finish(self) -> HeapUse {
+        HeapUse {
+            allocations: ALLOCATIONS.load(Ordering::Relaxed) - self.allocations,
+            allocated: ALLOCATED.load(Ordering::Relaxed) - self.allocated,
+            peak: (PEAK.load(Ordering::Relaxed) - self.live).max(0) as u64,
+        }
+    }
 }

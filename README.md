@@ -72,7 +72,9 @@ PATH=$HOME/.cargo/bin:$PATH cargo build --release -p mtproto-ffi --target aarch6
 
 The toolchain is pinned in `rust-toolchain.toml`. `.cargo/config.toml` enables the ARMv8 AES
 instructions (`aes_armv8`) and `mtproto-core` enables the hardware SHA-256 backend on aarch64;
-without them crypto runs about 15x slower. macOS packaging: `core-xprojects/mtproto-engine` in the
+without them crypto runs about 15x slower. `gzip_packed` goes through the system zlib (flate2's
+`zlib` feature; Apple's libz inflates with about half the instructions of miniz_oxide), so whatever
+links the static library also links `libz` (`-lz`; the iOS Bazel target declares it). macOS packaging: `core-xprojects/mtproto-engine` in the
 Telegram-Mac repo builds `MTProtoEngineFFI.xcframework` (arm64 + x86_64, macOS 10.13).
 
 ## Testing

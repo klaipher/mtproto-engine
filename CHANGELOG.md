@@ -6,6 +6,35 @@ their date when the app repositories pin them. What differs from upstream: [NANO
 
 ## Unreleased
 
+- gzip_packed decoding: the system zlib, one call, straight into the answer's buffer. `flate2` is built with its
+  `zlib` feature instead of `rust_backend` (miniz_oxide): Apple's libz (1.2.12 in both SDKs) inflates with about
+  half the instructions. `tl::mtproto::gunzip` no longer reads a `read::GzDecoder` (a 32 KB `BufReader` copy of the
+  input, a 16 KB stack chunk copied into the output, zlib keeping a 32 KB window): it parses the gzip header itself
+  as flate2's `GzDecoder` does (deflate only, reserved flags refused, FEXTRA, FNAME/FCOMMENT up to 65535 bytes,
+  FHCRC checked), inflates the first member with one `Decompress::decompress_vec(.., Finish)` into one allocation
+  of the declared size plus 258 bytes (zlib's `inflate_fast` needs room for a whole match; without it a 1 KB answer
+  cost 45% more), and checks CRC-32 and size. The bounds are unchanged (declared size refused above the limit,
+  capacity cut to the deflate bound, a longer stream cut at its declared size, failures charged to the packet
+  budget). The zlib fallback (no gzip magic) grows its buffer up to one byte past the limit and treats a call that
+  moves nothing as truncation. `mtproto-bench gzip`, `bench/nanogram-perf.sh --parts gzip --rounds 5`, baseline
+  (fc25d081, miniz streaming) against this, instructions per unpacked byte (median of 5) and thread CPU µs per
+  call (median): 3 KB messages 40.4 -> 22.7 (10.1 -> 6.1 µs), 18 KB 24.1 -> 11.6 (31.0 -> 17.9), 39 KB dialogs
+  22.2 -> 10.7 (64.6 -> 41.7), 152 KB 21.0 -> 9.95 (264 -> 154), 381 KB 20.7 -> 9.7 (918 -> 367), 1.5 MB difference
+  20.7 -> 9.5 (3739 -> 1697); 1.2 KB answer 68.4 -> 18.2 and a 300 KB language pack 21.8 -> 8.6 (side-by-side
+  builds). Heap per call: 3 allocations, peak 67 KB lower at every size (75.5 -> 8.5 KB for 1.2 KB; no 32 KB
+  BufReader, no window). Request compression (`gzip`, default level) changes little: libz takes 0-16% fewer
+  instructions but 5-15% more thread time than miniz_oxide for 1-18 KB requests (16 -> 18 µs at 1.2 KB). Also
+  measured and not taken: zlib-rs (pure Rust; 15.9-18.6 instr/byte with `runtime_detection`, 19-21 without it,
+  where its CRC-32 is software at 3.6 instr/byte; compression twice as fast as libz above 18 KB). Tests:
+  `tests/gunzip_edges.rs` (every block type and header shape at 0-300 KB and levels 0-9; every truncation; every
+  bit flip; corrupt blocks; lying trailers; multi-member input; random input; zlib streams, truncated and with a
+  wrong Adler-32; the previous streaming decoder kept as the reference on every gzip input), green with libz,
+  miniz_oxide and zlib-rs. Bench: `gzip` gains the `small-1k` and `langpack-300k` cases, a `gzip` (compression)
+  method and per-call heap use (`heap::HeapProbe`). Build: `BUILD` links `libz` (`sdk_dylibs`),
+  `scripts/verify-ios-link.sh` checks that flate2 calls the system libz's `_inflate`; `Cargo.lock`,
+  `Cargo.Bazel.lock`, `fuzz/Cargo.lock`: libz-sys 1.1.33 (+ its build-dependencies pkg-config, vcpkg) in place of
+  miniz_oxide, adler2, simd-adler32.
+
 - Bazel: the C ABI crate is a `rust_library` (`mtproto_engine_ffi`) that the iOS app links through its single Rust
   archive, `//third-party/nanogram-rust:nanogram_rust_archive` (klaipher/nanogram); `mtproto_engine_ffi_archive` is
   gone. The App Store build's rules_rust `lto=fat` had LTO-ed each of the app's five Rust archives on its own, each

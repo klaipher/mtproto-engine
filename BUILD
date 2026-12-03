@@ -3,7 +3,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library")
 
 # Pinned, not inherited: rules_rust follows the compilation mode, so under
 # --configuration=debug_* the engine would otherwise build at -Copt-level=0. The third-party crates
-# with hot non-generic code (sha2, sha1, miniz_oxide, num-bigint, ...) get the same pin through
+# with hot non-generic code (sha2, sha1, crc32fast, num-bigint, ...) get the same pin through
 # crate annotations in MODULE.bazel.
 #
 # No archive of its own (Nanogram): the C ABI crate is a rust_library linked into ONE app-wide
@@ -78,11 +78,19 @@ rust_library(
 
 # Same module name as the macOS MTProtoEngineFFI.xcframework, so the Swift wrapper's
 # `import MTProtoEngineFFI` compiles unchanged on both platforms.
+#
+# libz: gzip_packed goes through the system zlib (flate2's `zlib` feature). libz-sys has no build
+# script under Bazel (MODULE.bazel annotation), so the app's Rust archive only references
+# inflate/deflate and this is what links them, against the SDK's libz.tbd. In release the archive
+# is one LTO object, so a binary that links it through another wrapper only (tlottie, wallet,
+# speech) relies on -dead_strip dropping the engine's gzip code with its undefined inflate/deflate;
+# MtProtoKit links libz into the app and its extensions anyway.
 objc_library(
     name = "MTProtoEngineFFI",
     module_name = "MTProtoEngineFFI",
     enable_modules = True,
     hdrs = ["crates/mtproto-ffi/include/mtproto_engine.h"],
+    sdk_dylibs = ["libz"],
     deps = ["//third-party/nanogram-rust:nanogram_rust_archive"],
     visibility = ["//visibility:public"],
 )

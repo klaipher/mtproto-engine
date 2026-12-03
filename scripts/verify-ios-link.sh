@@ -1,14 +1,17 @@
 #!/bin/sh
 # Checks a linked, unstripped Mach-O (e.g. TelegramUIFramework of a debug_sim_arm64 build) for the
-# three properties the Bazel build of the Rust MTProto engine must keep. None of them is a build
-# error when lost: the crates silently fall back to software crypto (~15x slower), or std is
-# duplicated.
+# four properties the Bazel build of the Rust MTProto engine must keep. None of them is a build
+# error when lost: the crates silently fall back to software crypto (~15x slower), std is
+# duplicated, or a bundled zlib replaces the system's.
 #   1. one copy of the Rust standard library (core, alloc, std), shared by every Rust library:
 #      one crate hash each, and no non-generic std function defined twice (separately LTO-ed
 #      archives each carry an internalized std under the same hashes, so only the second test sees
 #      them; Nanogram links one archive, //third-party/nanogram-rust:nanogram_rust_archive);
 #   2. ARMv8 AES instructions in the engine's own AES code (`--cfg aes_armv8` on the `aes` crate);
-#   3. ARMv8 SHA-256 instructions in the `sha2` crate's compression (feature `asm`).
+#   3. ARMv8 SHA-256 instructions in the `sha2` crate's compression (feature `asm`);
+#   4. gzip_packed inflates with the system zlib: flate2 (or mtproto_core, where it is inlined) calls
+#      `_inflate` through a stub, and the binary imports `_inflate` from libz instead of defining one
+#      (libz-sys's build script, off in MODULE.bazel, would compile its bundled zlib when its probe fails).
 # 2 and 3 look at instructions, not symbol names: at -Copt-level=3 the backends' `target_feature`
 # functions are inlined into their callers (aes::armv8 into mtproto_core's AES-IGE/CTR,
 # sha2::sha256::aarch64 into sha2::sha256::compress256), so their own symbols disappear.
@@ -52,6 +55,7 @@ fi
 otool -arch arm64 -tV "$BIN" | awk '
     /^[^ \t0-9].*:$/ { current = $0; next }
     /\t(aese|aesd|sha256h|sha256h2)\./ { split($2, parts, "."); counts[parts[1] " " current]++ }
+    /symbol stub for: _inflate$/ { counts["inflate " current]++ }
     END { for (key in counts) print counts[key], key }
 ' > "$COUNTS"
 aes=$(grep -E ' (aese|aesd) .*12mtproto_core' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
@@ -68,4 +72,28 @@ else
     echo "FAIL: no sha256h in sha2::sha256 (is the sha2 asm feature enabled?)"
     status=1
 fi
+inflate_calls=$(grep -E ' inflate .*(6flate2|12mtproto_core)' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
+inflate_symbol=$(nm -m "$BIN" | grep -E ' _inflate( \(from [^)]*\))?$' || true)
+case "$inflate_symbol" in
+    *"(__TEXT,"*)
+        echo "FAIL: _inflate is defined in the binary, not imported from libz: $inflate_symbol"
+        status=1
+        ;;
+    *"(from libz)"*)
+        if [ "$inflate_calls" -gt 0 ]; then
+            echo "ok: $inflate_calls calls from flate2 to the system libz's inflate"
+        else
+            echo "FAIL: flate2 does not call _inflate (is flate2 built with its zlib feature?)"
+            status=1
+        fi
+        ;;
+    "")
+        echo "FAIL: no _inflate in the binary (is flate2 built with its zlib feature?)"
+        status=1
+        ;;
+    *)
+        echo "FAIL: _inflate does not come from libz: $inflate_symbol"
+        status=1
+        ;;
+esac
 exit $status

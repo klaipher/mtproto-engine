@@ -1,9 +1,7 @@
-use std::io::{Read, Write};
+use std::io::Write;
 
-use flate2::Compression;
-use flate2::read::GzDecoder;
-use flate2::read::ZlibDecoder;
 use flate2::write::GzEncoder;
+use flate2::{Compression, Crc, Decompress, FlushDecompress, Status};
 
 use super::ids;
 use super::{Reader, TlError, TlRead, TlResult, TlWrite, Writer};
@@ -640,7 +638,16 @@ pub fn parse_rpc_result_limited(result: &[u8], unpack_limit: usize) -> TlResult<
     }
 }
 
-const INFLATE_CHUNK: usize = 16 * 1024;
+/// The first allocation for a zlib stream, which declares no size.
+const ZLIB_FIRST_CAPACITY: usize = 64 * 1024;
+
+const GZIP_FHCRC: u8 = 0x02;
+const GZIP_FEXTRA: u8 = 0x04;
+const GZIP_FNAME: u8 = 0x08;
+const GZIP_FCOMMENT: u8 = 0x10;
+const GZIP_FRESERVED: u8 = 0xe0;
+/// flate2's limit on a gzip file name or comment (bytes before its NUL).
+const GZIP_MAX_HEADER_TEXT: usize = 65535;
 
 fn gzip_declared_size(data: &[u8]) -> Option<usize> {
     let is_gzip = data.len() >= 18 && data[0] == 0x1f && data[1] == 0x8b;
@@ -651,28 +658,102 @@ fn deflate_bound(compressed: usize) -> usize {
     compressed.saturating_sub(18).saturating_mul(1032).saturating_add(64)
 }
 
-fn read_bounded(mut reader: impl Read, capacity_hint: usize, limit: usize, output: &mut Vec<u8>) -> TlResult<()> {
-    output.reserve_exact(capacity_hint.min(limit));
-    let mut chunk = [0u8; INFLATE_CHUNK];
-    loop {
-        let read = match reader.read(&mut chunk) {
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(TlError::Gzip(error.to_string())),
-        };
-        if read == 0 {
-            return Ok(());
-        }
-        if output.len() + read > limit {
-            output.extend_from_slice(&chunk[..(limit - output.len()).min(read)]);
-            return Err(TlError::Gzip(format!("unpacked size exceeds {limit} bytes")));
-        }
-        if output.capacity() - output.len() < read {
-            let target = (output.capacity() * 2).clamp(output.len() + read, limit);
-            output.reserve_exact(target - output.len());
-        }
-        output.extend_from_slice(&chunk[..read]);
+/// Where a gzip member's deflate data starts (RFC 1952 §2.3), read as flate2's `GzDecoder` reads it:
+/// deflate only, reserved flags refused, file name and comment at most 65535 bytes each, the header
+/// CRC checked when the member has one.
+fn gzip_body_start(data: &[u8]) -> Option<usize> {
+    let header = data.get(..10)?;
+    let flags = header[3];
+    if header[..3] != [0x1f, 0x8b, 8] || flags & GZIP_FRESERVED != 0 {
+        return None;
     }
+    let mut position = 10;
+    if flags & GZIP_FEXTRA != 0 {
+        let length = u16::from_le_bytes(data.get(position..position + 2)?.try_into().ok()?) as usize;
+        position += 2 + length;
+        data.get(..position)?;
+    }
+    for flag in [GZIP_FNAME, GZIP_FCOMMENT] {
+        if flags & flag != 0 {
+            let length = data.get(position..)?.iter().take(GZIP_MAX_HEADER_TEXT + 1).position(|byte| *byte == 0)?;
+            position += length + 1;
+        }
+    }
+    if flags & GZIP_FHCRC != 0 {
+        let stored = u16::from_le_bytes(data.get(position..position + 2)?.try_into().ok()?);
+        let mut crc = Crc::new();
+        crc.update(&data[..position]);
+        if crc.sum() as u16 != stored {
+            return None;
+        }
+        position += 2;
+    }
+    Some(position)
+}
+
+/// Output room past the declared size. zlib's `inflate_fast` (and zlib-rs's, and miniz_oxide's fast
+/// loop) runs only while a whole match (258 bytes) fits; in an exact-size buffer the last 258 bytes
+/// take the slow path, which made a 1 KB answer cost 45% more instructions with Apple's zlib.
+const INFLATE_TAIL_ROOM: usize = 258;
+
+/// The first gzip member, inflated in one call straight into `output` (with no chunk buffer, no input
+/// copy and no window kept), where it may take `capacity` bytes: the trailer's declared size, cut to
+/// what the input can expand to. A stream that goes past `capacity`, ends early or fails its CRC-32 or
+/// size check is an error, and the output is then cut at `capacity`.
+fn inflate_gzip(data: &[u8], capacity: usize, output: &mut Vec<u8>) -> Option<()> {
+    let start = gzip_body_start(data)?;
+    output.reserve_exact(capacity.saturating_add(INFLATE_TAIL_ROOM));
+    let mut inflater = Decompress::new(false);
+    let unpacked = inflater.decompress_vec(&data[start..], output, FlushDecompress::Finish).ok();
+    let verified = unpacked.filter(|status| *status == Status::StreamEnd && output.len() <= capacity).and_then(|_| {
+        let end = start.checked_add(usize::try_from(inflater.total_in()).ok()?)?;
+        let trailer = data.get(end..end.checked_add(8)?)?;
+        let mut crc = Crc::new();
+        crc.update(output);
+        let size_matches = u64::from(u32::from_le_bytes(trailer[4..].try_into().ok()?)) == output.len() as u64;
+        (crc.sum() == u32::from_le_bytes(trailer[..4].try_into().ok()?) && size_matches).then_some(())
+    });
+    if verified.is_none() {
+        output.truncate(capacity);
+    }
+    verified
+}
+
+/// A zlib stream (no declared size), into an allocation that doubles up to one byte past `limit`, so a
+/// stream ending exactly at the limit is told from one that goes on. A call that moves neither input nor
+/// output with room left means the stream is truncated (miniz_oxide may hold decoded bytes back and
+/// hand them out on a call with no input, so an output that is not full alone proves nothing). A wrong
+/// Adler-32 is an error; past the limit the output is cut at it.
+fn inflate_zlib(data: &[u8], limit: usize, output: &mut Vec<u8>) -> TlResult<()> {
+    let ceiling = limit.saturating_add(1);
+    output.reserve_exact(data.len().saturating_mul(4).min(ZLIB_FIRST_CAPACITY).min(ceiling));
+    let mut inflater = Decompress::new(true);
+    loop {
+        let (read, written) = (inflater.total_in(), inflater.total_out());
+        let input = data.get(usize::try_from(read).unwrap_or(usize::MAX)..).unwrap_or_default();
+        let status = inflater
+            .decompress_vec(input, output, FlushDecompress::None)
+            .map_err(|error| TlError::Gzip(error.to_string()))?;
+        if status == Status::StreamEnd {
+            break;
+        }
+        if output.len() < output.capacity() {
+            if inflater.total_in() == read && inflater.total_out() == written {
+                return Err(TlError::Gzip("zlib stream is truncated".into()));
+            }
+            continue;
+        }
+        if output.len() >= ceiling {
+            break;
+        }
+        let target = output.capacity().saturating_mul(2).clamp(output.len() + 1, ceiling);
+        output.reserve_exact(target - output.len());
+    }
+    if output.len() > limit {
+        output.truncate(limit);
+        return Err(TlError::Gzip(format!("unpacked size exceeds {limit} bytes")));
+    }
+    Ok(())
 }
 
 fn inflate(data: &[u8], limit: usize) -> (TlResult<()>, Vec<u8>) {
@@ -681,11 +762,9 @@ fn inflate(data: &[u8], limit: usize) -> (TlResult<()>, Vec<u8>) {
         Some(declared) if declared > limit => {
             Err(TlError::Gzip(format!("declared unpacked size {declared} exceeds {limit} bytes")))
         }
-        Some(declared) => {
-            read_bounded(GzDecoder::new(data), declared.min(deflate_bound(data.len())), declared, &mut output)
-                .map_err(|_| TlError::Gzip(format!("unpacked data does not match its declared size {declared}")))
-        }
-        None => read_bounded(ZlibDecoder::new(data), (data.len() * 4).min(INFLATE_CHUNK * 4), limit, &mut output),
+        Some(declared) => inflate_gzip(data, declared.min(deflate_bound(data.len())), &mut output)
+            .ok_or_else(|| TlError::Gzip(format!("unpacked data does not match its declared size {declared}"))),
+        None => inflate_zlib(data, limit, &mut output),
     };
     (result, output)
 }
@@ -1064,7 +1143,11 @@ mod tests {
         let packed = gzip(&vec![7u8; 100_000]);
         let unpacked = gunzip(&packed, 1 << 20).unwrap();
         assert_eq!(unpacked.len(), 100_000);
-        assert_eq!(unpacked.capacity(), 100_000, "an honest stream is unpacked into one exact allocation");
+        assert_eq!(
+            unpacked.capacity(),
+            100_000 + INFLATE_TAIL_ROOM,
+            "an honest stream is unpacked into one allocation: its declared size and the decoder's room"
+        );
         assert!(gunzip(&packed, 99_999).is_err(), "a stream declaring more than the limit is refused");
         let mut lying = gzip(&vec![0u8; 5 << 20]);
         let trailer = lying.len() - 4;
