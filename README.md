@@ -13,7 +13,7 @@ depends on (see `docs/research/integration.md`), and fixes the MtProtoKit defect
 
 | Crate | Role |
 |---|---|
-| `mtproto-core` | Sans-IO protocol core, `#![forbid(unsafe_code)]`: crypto (AES-IGE/CTR, MTProto 2.0/1.0 KDF, RSA_PAD, DH checks, pq factorization), TL reader/writer and service messages, transports (abridged, intermediate, padded intermediate, obfuscated2, MTProxy simple/`dd`/`ee` fake-TLS, SOCKS5), auth key handshake, the session state machine and the RPC policy layer. Deterministic: time and randomness are injected. |
+| `mtproto-core` | Sans-IO protocol core, `#![deny(unsafe_code)]` (only `crypto::aes_armv8`, AES-256 with the ARMv8 AES instructions, allows it): crypto (AES-IGE/CTR, MTProto 2.0/1.0 KDF, RSA_PAD, DH checks, pq factorization), TL reader/writer and service messages, transports (abridged, intermediate, padded intermediate, obfuscated2, MTProxy simple/`dd`/`ee` fake-TLS, SOCKS5), auth key handshake, the session state machine and the RPC policy layer. Deterministic: time and randomness are injected. |
 | `mtproto-engine` | Runtime: a small pool of mio reactor threads that own sessions and sockets, timers, connection management (address failover, backoff, proxies, pause/resume, idle disconnect), progress and usage accounting. Thread-safe handle callable from any thread. |
 | `mtproto-ffi` | C ABI (`include/mtproto_engine.h`) and static library used by the Swift wrapper. |
 | `mtproto-testserver` | In-process fake Telegram server with fault injection; library for tests and a standalone binary. |
@@ -187,7 +187,9 @@ decode of synthesized TL) and a `sample` profile, alternating the builds round b
 median (best). Besides CPU seconds the client reports its kernel counters (instructions, cycles,
 P-core share, wake-ups, energy) and, through the engine's `bench-stats` feature (off in app
 builds), each reactor thread's poll() wake-ups and packets. `--aa` runs a copy of the same build as
-the candidate: the noise floor on this host.
+the candidate: the noise floor on this host. Give every checkout its own `CARGO_TARGET_DIR` (the
+script uses `<checkout>/target/nanogram-perf`): files from `git archive` keep the commit's mtimes, so
+several exports built into one shared target directory silently reuse the first binary (RUST-HP-14).
 
 ### Through TelegramCore
 

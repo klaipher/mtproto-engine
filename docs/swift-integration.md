@@ -516,7 +516,7 @@ one account's probe, another account's silent session waits up to ten minutes fo
 | APNS / reCAPTCHA verification without a value | request parked forever (macOS verifiers complete empty) | fails with `403 APNS_PUSH_TIMEOUT` / `403 RECAPTCHA_TIMEOUT` | requested; uses TelegramCore's literals |
 | `AUTH_KEY_PERM_EMPTY` | drops the whole packet, transport reset, waits for a key with no transactions | engine parks the request (backoff); wrapper pauses the session until the replacement key arrives | same effect without an FFI to drop a key without losing requests |
 | Callback queue | one global manager queue | one serial queue per session | parallelism; ordering per session is kept |
-| Liveness | 12 s response timer after a write, no pings | engine pings with tdlib's timing while an answer is awaited (ping every ~2 s, disconnect after ~5–7 s), `online` following `Network.isUserOnline` (wired on iOS only; macOS stays offline-timed); with nothing awaited the online main session pings every 15 s and disconnects after 33 s silent, every other session (and every session offline: background, secondary accounts) ~60 s and ~135 s without reads (protocol coverage L01); 5 s timer only for `needsTimeoutTimer` | see risks |
+| Liveness | 12 s response timer after a write, no pings | engine pings with tdlib's timing while an answer is awaited (ping every ~2 s, disconnect after ~5–7 s), the main session's `online` following `Network.isUserOnline` (wired on iOS only; macOS stays offline-timed; Nanogram's transfer sessions, `Download.swift`, are never set online); with nothing awaited the online main session pings every 15 s and disconnects after 33 s silent, every other session (and every session offline: background, secondary accounts) ~60 s and ~135 s without reads (protocol coverage L01); 5 s timer only for `needsTimeoutTimer` | see risks |
 | Worker connections | kept while resumed | idle workers disconnect after 60 s | engine default; reconnect on the next request |
 | Token gating | only at transport reset; a 401 parks only that request | engine gates every request while the token is missing | engine semantics; same outcome once the token arrives |
 | IPv6 | chosen per connection by scheme stats | IPv6 addresses appended only when MTContext would consider IPv6 at creation/refresh | the engine cycles a fixed list |
@@ -623,8 +623,9 @@ exactly as `MTTcpConnection` does; iOS only.
    are installed: it then runs over the engine and weighs the evidence and the validation call of section
    9b. Refused binds alone never log out. A `401` is the server's own verdict, so that path stays a direct
    logout.
-2. **Liveness.** Sessions follow `Network.isUserOnline` (`Account.shouldKeepOnlinePresence`, wired on iOS
-   only). While an answer is awaited, a dead connection is dropped after about `3.5 × max(2, 1.5·rtt + 1)` s
+2. **Liveness.** The main session follows `Network.isUserOnline` (`Account.shouldKeepOnlinePresence`, wired on
+   iOS only); Nanogram's TelegramCore never sets the transfer sessions online (`Download.swift`), so they keep the
+   offline timing (correction 2026-12-03, RUST-PC-12). While an answer is awaited, a dead connection is dropped after about `3.5 × max(2, 1.5·rtt + 1)` s
    (`2.5 ×` on the online main session), online or not. With nothing awaited the online main session pings
    every 15 s and drops a connection silent for 33 s; idle offline sessions (background, secondary accounts)
    and idle non-main sessions take ~60–135 s, where MtProtoKit closes after 12 s without a response.

@@ -4,7 +4,8 @@ Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 (t
 Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS
 (`third-party/mtproto-engine`) and Nanogram for macOS (through the iOS core). History of changes:
 [CHANGELOG.md](CHANGELOG.md). Format: docs/fork-records.md in klaipher/nanogram. Last checked against
-`git diff 39ca2bc4..nanogram --stat`: 2026-12-03 (after the integration of the Rust-core tracks).
+`git diff 39ca2bc4..nanogram --stat`: 2026-12-03 (after the integration of the Rust-core tracks; then the ARMv8
+AES-256 change).
 
 ### Benchmark instrumentation and the Nanogram baseline
 - What: `mtproto-bench` measures what the app pays: each client process reports the kernel's own counters
@@ -32,9 +33,9 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
 ### Bazel: the FFI crate is a rust_library in the app's single Rust archive
 - What: `BUILD` no longer has `mtproto_engine_ffi_archive` (`rust_static_library`); `mtproto_engine_ffi` is a
   `rust_library`, and `MTProtoEngineFFI` links `//third-party/nanogram-rust:nanogram_rust_archive`, the iOS app's one
-  Rust archive (engine, wallet-engine, tlottie, tinyasr, tinylid). `scripts/verify-ios-link.sh` also fails when
-  non-generic std functions are defined more than 10 times over (separately LTO-ed archives: about 100; one archive: 0;
-  no LTO: 3). `bench/nanogram-pgo.sh` measures profile-guided optimisation with Cargo (it changes no build).
+  Rust archive (engine, wallet-engine, tlottie, tinyasr, tinylid). `scripts/verify-ios-link.sh` also fails when more
+  than 10 distinct non-generic std functions are each defined more than once (separately LTO-ed archives: about 100
+  such functions; one archive: 0; no LTO: 3; wording corrected 2026-12-03, RUST-BU-13). `bench/nanogram-pgo.sh` measures profile-guided optimisation with Cargo (it changes no build).
 - Why: the App Store build passes rules_rust `lto=fat`, which LTO-s every `rust_static_library`, so five archives
   carried five internalized std copies and ld warned about a duplicate `_rust_eh_personality` (measured +750 KB of
   `__text` against one archive; the engine's own code is the same either way).
@@ -84,6 +85,34 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
   (`piecewise_decrypt_and_hash_matches_one_pass_reference`, `decryptor_in_pieces_matches_one_shot`); if upstream
   touches `decrypt_message`, keep the check order. Codegen check: the decrypt loop of `aes_ige_decrypt` in an
   `aarch64` release build has no `fmov`/`mov.d` between the `aesd`/`aesimc` chains.
+
+### AES-256 per message with the ARMv8 AES instructions (key schedule in registers, IGE state in Vd)
+- What: `crypto::aes_armv8` (aarch64, little-endian), the crate's only `unsafe` (`lib.rs`: `#![deny(unsafe_code)]`, was
+  `forbid`): the AES-256 key expansion two round keys per step in vector registers (AESE with a zero round key is
+  SubWord of a word copied into all four columns; TBL for RotWord, EXT/EOR for the running XOR), the decryption keys as
+  AESIMC of the encryption keys in reverse order, and AES-256-IGE loops whose AES rounds are `asm!` pairs with the
+  state in the destination register: the chaining block the previous block produced is the first instruction's state,
+  the input block XORed with the first round key its key operand. `AesIgeDecryptor`, `aes_ige_encrypt` and
+  `aes_ige_decrypt` use it when the CPU has the instructions (compile-time on every Apple target, runtime detection
+  elsewhere) and the `aes` crate otherwise; `AesIge` stays on the `aes` crate. `AesCtr` builds only the encryption
+  schedule (`Aes256Enc`).
+- Why: every MTProto 2.0 message has its own key, and the `aes` crate's schedule (52 words through memory, copied,
+  inverted, wiped) was 10.4% of the small-call reactor (RUST-HP-09; owner 2026-12-03: do it, unsafe NEON in the fork
+  approved). Apple cores take a value later through AESE/AESD's second operand, and LLVM swaps the intrinsics'
+  operands, hence `asm!`. Numbers: CHANGELOG.md.
+- Where: `crates/mtproto-core/src/crypto/{aes_armv8,aes_ige,aes_ctr,mod}.rs`, `crates/mtproto-core/src/lib.rs`,
+  `scripts/verify-ios-link.sh` (check 2 now also needs AES instructions in AES-CTR, the `aes` crate's), README.
+- Upstream: candidate (no format or behaviour change; upstream may not want `unsafe` in `mtproto-core`).
+- Sync: `cargo test -p mtproto-core --lib crypto::` (`fips_197_a3_key_expansion_in_vector_registers`,
+  `every_round_key_matches_the_reference_for_many_keys`, `aes_256_known_answers`,
+  `single_blocks_match_rustcrypto_for_random_keys`, `mtproto_sample_known_answer_with_every_backend_and_in_pieces`,
+  `every_backend_matches_the_reference_for_random_inputs`), and once with `RUSTFLAGS=-Ctarget-feature=-aes` for the
+  runtime-detected path. If upstream touches `aes_ige.rs`, keep the dispatch to `aes_armv8` and the `aes` crate as the
+  fallback. Codegen check (`nanogram-ios` profile): `decrypt_message` has 13 AESE, 7 TBL and 26 AESIMC, no round
+  key stored before the expansion ends, and in the decrypt loop the previous plaintext block is the destination of the
+  first AESD;
+  `IgeDecryptor` keeps `repr(C)` with the keys between `c_prev` and `p_prev` (side by side, LLVM saves them with one
+  STP and the next 256-byte piece's LDP stalls the chain).
 
 ### Query-trace log lines only for a host that keeps them (`mt_engine_set_log_filter`)
 - What: `EngineCallbacks::log_enabled(level)` (default true); `SessionRuntime::log_query_trace` asks it before
@@ -158,7 +187,10 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
   online main session pings every 15 s (`ONLINE_IDLE_PING_INTERVAL`) and cuts after 33 s without a packet
   (`ONLINE_IDLE_PING_DISCONNECT_DELAY`); every other session idles on the offline timing (60-65 s, 135-140 s), online or
   not. The online main session gives the server 35 s with every ping, also while busy (`server_disconnect_delay`). The
-  first query after idling takes a ping along (`refresh_busy` before the ping decision in `flush_packet`).
+  first query after idling takes a ping along on the online main session (`refresh_busy` before the ping decision in
+  `flush_packet`); on the others only when their last ping is older than half the server's ping interval (about 35 s
+  for a worker), however long the idle, since `refresh_busy` counts the start of waiting as a read; otherwise the probe
+  (L08) cuts a dead link at about 2 s instead of 1 s (review 2026-12-03, RUST-PC-09; docs corrected, behaviour kept).
 - Why: battery: the owner's iPhone (build 202612021030) pinged on every connection about every 2 s while the app was in
   front, so the cellular radio never idled. Integrated numbers: CHANGELOG.md (online main thread 30 -> 4 pings a minute).
 - Where: `crates/mtproto-core/src/session/mod.rs` (`ONLINE_IDLE_PING_INTERVAL`, `ONLINE_IDLE_PING_DISCONNECT_DELAY`,

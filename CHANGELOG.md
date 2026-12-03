@@ -6,6 +6,82 @@ their date when the app repositories pin them. What differs from upstream: [NANO
 
 ## Unreleased
 
+- AES-256 per message with the ARMv8 AES instructions (5768cb6; RUST-HP-09; owner 2026-12-03: do it, unsafe NEON in
+  the fork approved). Every MTProto 2.0 message has its own AES-256 key and IV (`message_key_v2`: two SHA-256 over the
+  msg_key and two 36-byte slices of the auth key), so every message needs its own key schedule. What ran per message
+  on iOS before: the `aes` crate 0.8.4, armv8 backend (`--cfg aes_armv8` from the MODULE.bazel annotation; the
+  `-Ctarget-cpu=apple-a12` of .bazelrc makes the `aes` target feature static, so `cpufeatures` decides at compile
+  time). An incoming message ran `Aes256Dec::new` = `Aes256Enc::new` (`expand_key`: 52 words through a stack array,
+  each loaded back from the store of the word before it, each of the 14 SubWords moved into a vector register for
+  AESE and back), then a copy, 13 AESIMC, a reversed copy and a wipe of the encryption schedule; an outgoing one
+  `Aes256Enc::new`. No
+  schedule was built twice, but the inverse needed the whole encryption schedule first and every step went through
+  memory: 10.4% of the small-call reactor in the integrated profile, the largest hotspot after `recvfrom`.
+  Now `crypto::aes_armv8` (aarch64, little-endian; the crate's only `unsafe`, `lib.rs` `#![deny(unsafe_code)]`, was
+  `forbid`): the expansion makes two round keys per step in vector registers (AESE with a zero round key is SubWord of
+  a word copied into all four columns, since ShiftRows then moves nothing; one TBL for RotWord and the copy, two
+  EXT/EOR for the running XOR); the decryption keys are AESIMC of the encryption keys in reverse order, each as soon as
+  it exists; the IGE loops pass the chaining block the previous block produced as the first AESE/AESD's state, with the
+  input block XORed with the first round key as its key operand, and XOR the last round key into the other chaining
+  block, both off the serial path. The rounds are `asm!` pairs (AESE+AESMC, AESD+AESIMC) so the state stays the
+  destination register: through the second operand a value arrives later on Apple cores, and LLVM swapped the
+  intrinsics' operands (M4, 512 KB: decryption 2.04 cycles/byte with the chaining block as the key operand, 1.88 as
+  the state). `AesIgeDecryptor` is `repr(C)` with its keys between the two chaining blocks (side by side LLVM saved
+  them with one STP and the next 256-byte piece's LDP stalled the chain: 2.13 against 2.05 cycles/byte) and reads its
+  keys with volatile loads per piece, so its wiped field stays their only copy in memory. `AesCtr` builds only the
+  encryption schedule (`Aes256Enc`; `Aes256` built both). Without the instructions (runtime detection; compile-time on
+  every Apple target) and on other architectures the `aes` crate runs as before; `AesIge` stays on it.
+  Measured per call with a host probe (`proc_pid_rusage` instructions and cycles; the engine at ee9ada6c and this
+  change, App Store code generation, alternated, 5 rounds, median; Apple M4 at load 3-6): a new decryption schedule
+  and one block 528 -> 71 cycles (1060 -> 271 instructions), a new encryption schedule and one block 324 -> 42;
+  `decrypt_message` 16-byte body 1107 -> 746 cycles (-33%), 128 B 1447 -> 997 (-31%), 256 B -22%, 1 KB -15%, 4 KB
+  -5%, 16 KB -3%, 512 KB -3% (the msg_key SHA-256 sets the pace there); `encrypt_message` 16 B 1196 -> 773 (-35%),
+  128 B -27%, 1 KB -12%, 4 KB -7%, 512 KB -4%; AES-256-IGE alone 2.12 -> 1.88 cycles/byte decrypting, 2.13 -> 1.97
+  encrypting, 512 KB in 256-byte pieces 2.10 -> 1.89. The cycle ranges of the rounds do not overlap at any size.
+  `bench/nanogram-perf.sh --parts cpu` from the ee9ada6c checkout with this change as the candidate (rustc 1.99.1,
+  `nanogram-ios`, apple-a12, aes_armv8; alternated round by round; M4 host shared with other agents, load 3-31; small
+  calls ran mostly on E-cores, 31-33% P-core, at about twice the instructions per call of the integration run above),
+  medians a -> b, instructions M / cycles M / CPU s. First invocation (5 rounds, load 3-4): latency 2000 sequential
+  465.6 -> 462.8 / 223.6 -> 215.3 / 0.066 -> 0.064; small 100k 3704 -> 3648 / 2422 -> 2452 / 0.81 -> 0.83; small 1M
+  37453 -> 37089 / 24741 -> 24135 / 7.95 -> 8.00; media 512 KB parts 9509 -> 9489 / 3916 -> 3735 / 1.10 -> 1.03; media
+  128 KB 2560 -> 2546 / 956 -> 944 / 0.249 -> 0.253; mixed 4775 -> 4749 / 1962 -> 1830 / 0.554 -> 0.511. Second (5
+  rounds, load 27-29): latency 478 -> 464 / 311 -> 281 / 0.092 -> 0.082; small 100k 3886 -> 3836 / 2963 -> 2863 /
+  0.98 -> 0.94; small 1M 37822 -> 35674 / 28819 -> 26835 / 9.25 -> 8.57; media 512 KB 9604 -> 9510 / 4363 -> 4100 /
+  1.30 -> 1.19; media 128 KB 2583 -> 2581 / 1180 -> 1144 / 0.343 -> 0.335; mixed 4783 -> 4753 / 1952 -> 1842 / 0.531
+  -> 0.495. Third (10 rounds, small 1M and media 512 KB only, during a load spike to 31): small 1M 39709 -> 39442 /
+  24472 -> 24900; media 512 KB 9508 -> 9574 / 4074 -> 4175 (cycle ranges 3519-5025 and 3371-4970). Noise, A/A of
+  the baseline binary (3 rounds, load 14-27): latency +9.3% instructions and +70% cycles, small 100k -1.5% / +2.5%,
+  small 1M -6.3% / -5.5%, media 512 KB 0.0% / -0.3%, media 128 KB 0.0% / -0.7%, mixed +0.1% / +1.2%. So on this host
+  today only media and mixed resolve: -0.2 to -1.0% instructions (A/A 0.1%) and -1.3 to -6.7% cycles in the two
+  ordinary invocations; small and sequential calls move by less than their A/A noise, and the probe above and this
+  profile carry them: `--parts profile` (`sample`, 10 s, 1M small calls), samples in the engine's AES code (the
+  schedule, `decrypt_message`, `aes_ige_encrypt`, `AesCtr`) 309 -> 158 of 3475 and 3589 busy (8.8% -> 4.4%;
+  `Aes256Dec::new` alone was 185, 5.3%; the busy count leaves out `semaphore_timedwait_trap`, which the script's
+  filter misses). Results: `target/nanogram-perf/results/{ab-cpu,ab-cpu-2,ab-small-1m,ab-media-512k,aa-cpu,profile-a,
+  profile-b}` in the measuring checkout (not committed).
+  Tests: `crypto::aes_armv8::tests` (FIPS-197 A.3 key expansion; FIPS-197 C.3 and SP 800-38A F.1.5 ECB-AES256 both
+  ways; every encryption and decryption round key against a FIPS-197 reference written in the test, its S-box computed
+  from the GF(2^8) definition, for 28,194 keys; 20,000 random blocks against RustCrypto both ways) and
+  `crypto::aes_ige::tests` (the IGE paper's AES-128 vectors pin the reference IGE; the AES-256-IGE known answer of
+  core.telegram.org/mtproto/samples-auth_key, 592 bytes, through every backend and in pieces; 3,000 random cases up to
+  32 KB against the reference and the `aes` crate's backend; the earlier proptests). Run: `cargo test --workspace
+  --no-fail-fast` 1116 passed, 2 ignored, 1 failed (`http_named_addresses`, "the accept queue never filled": the
+  loopback flake recorded below, 2 of 3 reruns pass); the crypto tests again with `RUSTFLAGS=-Ctarget-feature=-aes`
+  (runtime detection), 53 pass; clippy clean for the new code; `cargo check` for aarch64-apple-ios (1.96.1,
+  1.99.1), x86_64-apple-darwin (1.96.1) and aarch64-apple-darwin with the Mac's rustc 1.100.0.
+  `scripts/verify-ios-link.sh` check 2 now also needs AES instructions in AES-CTR (the `aes` crate's), since the IGE
+  code has its own whatever the cfg (a build without `aes_armv8` now fails it: 81 in mtproto_core, 0 in AES-CTR).
+
+- Records corrected (2026-12-03 review ledger, batched for this bump; a07b2ef for the bench and comments): RUST-ZL-09
+  (request gzip numbers in the zlib entry below; the owner accepted request compression through libz), RUST-ZL-10
+  (`mtproto-bench gzip` packs each case once in the orchestrating build and every build decodes those bytes, through
+  `MTPROTO_BENCH_GZIP_INPUTS`; the 1.2 KB figure below is corrected), RUST-ZL-11 (stale comments: Cargo.toml, the
+  gzipbench header, `INFLATE_TAIL_ROOM`; 45% -> 75%), RUST-HP-12 (4124c79's CPU and cycle claims, in the hot-path entry
+  below), RUST-PC-09 (the ride-along ping after idling is certain on the online main session only: protocol-coverage
+  L01, NANOGRAM-CHANGES, the ping-cadence entry below and `flush_packet`'s comment), RUST-PC-12 (swift-integration.md:
+  only the main session follows `Network.isUserOnline`), RUST-BU-13 (NANOGRAM-CHANGES: the duplicate-std check counts
+  distinct functions defined more than once), RUST-HP-14 (README: one `CARGO_TARGET_DIR` per checkout).
+
 - Integration on `nanogram` (2026-12-03, owner: "Роби по раст ядру все ... міряй все і вмикай всі оптимізації ...
   Зроби форки якщо треба"). The Rust-core tracks are merged, not rebased, on the baseline harness fc25d081, so every
   commit named in the entries below is on `nanogram`: build files (2feb26f), gzip_packed through the system zlib
@@ -75,7 +151,11 @@ their date when the app repositories pin them. What differs from upstream: [NANO
   the server's delay; every other session idles on the offline timing (60-65 s, 135-140 s) whether or not it is told
   it is online, as tdlib's non-primary sessions do. The first query after idling takes a ping along (`refresh_busy`
   before the ping decision in `flush_packet`), so a waiting request on a dead connection is still cut in about 5 s on
-  the main session and 7 s on the others. Why: on the owner's iPhone (build 202612021030) every connection pinged about
+  the main session and 7 s on the others. (Corrected by review 2026-12-03, RUST-PC-09: the ride-along ping is certain on
+  the online main session only. On the others `refresh_busy` counts the start of waiting as a read, so `may_ping` lets
+  one ride along only when the last ping is older than half the server's ping interval, about 35 s for a worker,
+  however long the idle; otherwise the probe (L08) cuts a dead link at about 2 s instead of 1 s. The 5 s and 7 s read
+  timeouts stand.) Why: on the owner's iPhone (build 202612021030) every connection pinged about
   every 2 s while the app was in front, so the cellular radio never idled. Tests: `session::tests::ping_cadence`
   (9 tests on a fake clock); `online_mode_pings_faster` and
   `a_session_receiving_answers_pings_no_more_than_the_server_needs` follow the new contract. Docs:
@@ -161,7 +241,10 @@ their date when the app repositories pin them. What differs from upstream: [NANO
     is known to be empty (only writes refill it): getsockopt went from 3% of a download's reactor time to 0.2%.
   - 4124c79: `EngineCallbacks::log_enabled` and C `mt_engine_set_log_filter`: the per-call query trace (two
     Info lines per call) is formatted only when the host keeps Info lines, each line in one pass into one
-    buffer; -31% instructions for small calls with logging off. Additive ABI, version stays 5.
+    buffer; -31% instructions for small calls with logging off. Additive ABI, version stays 5. (The commit
+    message's CPU 0.393 -> 0.311 s and cycles 1276 -> 1000 M, about -21%, overstate it: the review of
+    2026-12-03 measured about -11% CPU and -13 to -14% cycles on small calls and no change on sequential
+    calls; the instructions, -32% there, stand. RUST-HP-12; the pushed commit is not rewritten.)
   - b706679, 14594b4: RPC events and the dispatch snapshot go through kept buffers; the per-call
     `order: BTreeMap` is gone (the submission order is rebuilt from each request's `seq` when needed).
   - a883403: gunzip inflates a gzip member straight into its declared size (no 16 KB staging chunk). Replaced at
@@ -178,7 +261,8 @@ their date when the app repositories pin them. What differs from upstream: [NANO
   as flate2's `GzDecoder` does (deflate only, reserved flags refused, FEXTRA, FNAME/FCOMMENT up to 65535 bytes,
   FHCRC checked), inflates the first member with one `Decompress::decompress_vec(.., Finish)` into one allocation
   of the declared size plus 258 bytes (zlib's `inflate_fast` needs room for a whole match; without it a 1 KB answer
-  cost 45% more), and checks CRC-32 and size. The bounds are unchanged (declared size refused above the limit,
+  cost 75% more instructions than with it, 45% more than the streaming decoder; corrected 2026-12-03, RUST-ZL-11),
+  and checks CRC-32 and size. The bounds are unchanged (declared size refused above the limit,
   capacity cut to the deflate bound, a longer stream cut at its declared size, failures charged to the packet
   budget). The zlib fallback (no gzip magic) grows its buffer up to one byte past the limit and treats a call that
   moves nothing as truncation. `mtproto-bench gzip`, `bench/nanogram-perf.sh --parts gzip --rounds 5`, baseline
@@ -186,9 +270,12 @@ their date when the app repositories pin them. What differs from upstream: [NANO
   call (median): 3 KB messages 40.4 -> 22.7 (10.1 -> 6.1 µs), 18 KB 24.1 -> 11.6 (31.0 -> 17.9), 39 KB dialogs
   22.2 -> 10.7 (64.6 -> 41.7), 152 KB 21.0 -> 9.95 (264 -> 154), 381 KB 20.7 -> 9.7 (918 -> 367), 1.5 MB difference
   20.7 -> 9.5 (3739 -> 1697); 1.2 KB answer 68.4 -> 18.2 and a 300 KB language pack 21.8 -> 8.6 (side-by-side
-  builds). Heap per call: 3 allocations, peak 67 KB lower at every size (75.5 -> 8.5 KB for 1.2 KB; no 32 KB
-  BufReader, no window). Request compression (`gzip`, default level) changes little: libz takes 0-16% fewer
-  instructions but 5-15% more thread time than miniz_oxide for 1-18 KB requests (16 -> 18 µs at 1.2 KB). Also
+  builds; each build decoded its own encoder's stream, and for 1.2 KB one was fixed-Huffman, the other dynamic: on the
+  same dynamic stream the gain is 38%, review 2026-12-03, RUST-ZL-10; `gzip` now shares one packed input). Heap per call: 3 allocations, peak 67 KB lower at every size (75.5 -> 8.5 KB for 1.2 KB; no 32 KB
+  BufReader, no window). Request compression (`gzip`, default level) comes out mixed (corrected by review
+  2026-12-03, RUST-ZL-09; the earlier "0-16% fewer instructions, 5-15% more thread time" was wrong): libz against
+  miniz_oxide +9.5% instructions at 1.2 KB, +1.4% at 3 KB, -16% at 18 KB, -8% at 256 B, thread time up to +19%
+  (16 -> 18 µs at 1.2 KB). The owner accepted request compression through libz on these numbers (2026-12-03). Also
   measured and not taken: zlib-rs (pure Rust; 15.9-18.6 instr/byte with `runtime_detection`, 19-21 without it,
   where its CRC-32 is software at 3.6 instr/byte; compression twice as fast as libz above 18 KB). Tests:
   `tests/gunzip_edges.rs` (every block type and header shape at 0-300 KB and levels 0-9; every truncation; every
