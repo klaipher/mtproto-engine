@@ -1,4 +1,4 @@
-use aes::Aes256;
+use aes::Aes256Enc;
 use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use zeroize::Zeroize;
 
@@ -6,7 +6,8 @@ const PARALLEL_BLOCKS: usize = 8;
 const KEYSTREAM_LEN: usize = PARALLEL_BLOCKS * 16;
 
 pub struct AesCtr {
-    cipher: Aes256,
+    // CTR only ever runs the forward cipher: no decryption schedule (Aes256 built both).
+    cipher: Aes256Enc,
     counter: u128,
     keystream: [u8; KEYSTREAM_LEN],
     offset: usize,
@@ -15,7 +16,7 @@ pub struct AesCtr {
 impl AesCtr {
     pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
         Self {
-            cipher: Aes256::new(GenericArray::from_slice(key)),
+            cipher: Aes256Enc::new(GenericArray::from_slice(key)),
             counter: u128::from_be_bytes(*iv),
             keystream: [0; KEYSTREAM_LEN],
             offset: KEYSTREAM_LEN,

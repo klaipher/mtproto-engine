@@ -1,4 +1,8 @@
 mod aes_ctr;
+// The crate's only `unsafe`: AES-256 with the ARMv8 AES instructions for the per-message AES-256-IGE.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+mod aes_armv8;
 mod aes_ige;
 mod dh;
 mod factor;

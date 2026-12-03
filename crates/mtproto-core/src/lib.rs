@@ -1,4 +1,6 @@
-#![forbid(unsafe_code)]
+// `deny`, not `forbid`: crypto::aes_armv8 alone allows `unsafe` (ARMv8 AES intrinsics and `asm!`; owner decision
+// 2026-12-03, RUST-HP-09). Everything else stays safe.
+#![deny(unsafe_code)]
 
 pub mod auth_key;
 pub mod crypto;

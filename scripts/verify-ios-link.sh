@@ -7,13 +7,15 @@
 #      one crate hash each, and no non-generic std function defined twice (separately LTO-ed
 #      archives each carry an internalized std under the same hashes, so only the second test sees
 #      them; Nanogram links one archive, //third-party/nanogram-rust:nanogram_rust_archive);
-#   2. ARMv8 AES instructions in the engine's own AES code (`--cfg aes_armv8` on the `aes` crate);
+#   2. ARMv8 AES instructions in the engine's AES code: AES-256-IGE has its own (crypto::aes_armv8,
+#      always on aarch64), so the check that counts is AES-CTR's, which still runs the `aes` crate and
+#      needs `--cfg aes_armv8` on it;
 #   3. ARMv8 SHA-256 instructions in the `sha2` crate's compression (feature `asm`);
 #   4. gzip_packed inflates with the system zlib: flate2 (or mtproto_core, where it is inlined) calls
 #      `_inflate` through a stub, and the binary imports `_inflate` from libz instead of defining one
 #      (libz-sys's build script, off in MODULE.bazel, would compile its bundled zlib when its probe fails).
 # 2 and 3 look at instructions, not symbol names: at -Copt-level=3 the backends' `target_feature`
-# functions are inlined into their callers (aes::armv8 into mtproto_core's AES-IGE/CTR,
+# functions are inlined into their callers (aes::armv8 into mtproto_core's AES-CTR,
 # sha2::sha256::aarch64 into sha2::sha256::compress256), so their own symbols disappear.
 # Check 3 cannot tell the engine's sha2 from wallet-engine's (both crates are named sha2); wallet-engine
 # builds sha2 without `asm` today, so its compression has no SHA-256 instructions.
@@ -59,10 +61,13 @@ otool -arch arm64 -tV "$BIN" | awk '
     END { for (key in counts) print counts[key], key }
 ' > "$COUNTS"
 aes=$(grep -E ' (aese|aesd) .*12mtproto_core' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
-if [ "$aes" -gt 0 ]; then
-    echo "ok: $aes ARMv8 AES instructions in mtproto_core"
+# AES-CTR (the obfuscated transports) is the `aes` crate's code inlined into mtproto_core's
+# crypto::aes_ctr and transport functions; without `--cfg aes_armv8` it is the software fixslice there.
+ctr=$(grep -E ' aese .*12mtproto_core.*(7aes_ctr|9transport)' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
+if [ "$aes" -gt 0 ] && [ "$ctr" -gt 0 ]; then
+    echo "ok: $aes ARMv8 AES instructions in mtproto_core, $ctr of them in AES-CTR (the aes crate)"
 else
-    echo "FAIL: no aese/aesd in mtproto_core (is --cfg aes_armv8 applied to the aes crate?)"
+    echo "FAIL: $aes aese/aesd in mtproto_core, $ctr in AES-CTR (is --cfg aes_armv8 applied to the aes crate?)"
     status=1
 fi
 sha=$(grep -E ' sha256h2? .*_4sha26sha256' "$COUNTS" | awk '{ sum += $1 } END { print sum + 0 }')
