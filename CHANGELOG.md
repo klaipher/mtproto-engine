@@ -6,6 +6,82 @@ their date when the app repositories pin them. What differs from upstream: [NANO
 
 ## Unreleased
 
+- Integration on `nanogram` (2026-12-03, owner: "Роби по раст ядру все ... міряй все і вмикай всі оптимізації ...
+  Зроби форки якщо треба"). The Rust-core tracks are merged, not rebased, on the baseline harness fc25d081, so every
+  commit named in the entries below is on `nanogram`: build files (2feb26f), gzip_packed through the system zlib
+  (c6bd5ed), hot path (e368d69), idle wake-ups (51c51fd), ping cadence (8c05965). Conflicts: records kept whole; the
+  engine `BUILD`'s `MTProtoEngineFFI` keeps both the app-wide archive dependency and `sdk_dylibs = ["libz"]`;
+  `verify-ios-link.sh` has both new checks (duplicated std, system zlib); `gunzip` is the zlib track's one-shot decoder
+  (it replaces the hot-path commit a883403's `inflate_declared`, whose trailer test stays and passes); the two new
+  `session` constants of W04 and the ping cadence sit side by side (W04 sends early through `may_ping`/`ping_due_at`,
+  so it follows the new cadence unchanged). Tests on the merged tree: `cargo test --workspace` 1108 passed, 2 ignored,
+  1 failed: `http_named_addresses` panics in its own setup ("the accept queue never filled", loopback `listen(fd, 1)`
+  on this host; passed 2 of 3 reruns, failed the same way at the baseline in other worktrees); `explorer_long` and the
+  `mtproto-fuzz` pass: see the superproject CHANGELOG. Measured against fc25d081 with `bench/nanogram-perf.sh`
+  (App Store code generation: rustc 1.99.1, fat LTO, opt 3, cgu 1, panic abort, apple-a12, aes_armv8; run from the
+  fc25d081 checkout with `--candidate` this tree, builds alternated round by round, 5 rounds, median (best); Apple M4
+  host at load 1.4-3.6, loopback through netsim "perfect", not a phone):
+  - CPU suite, baseline -> integrated: instructions M / cycles M / CPU s / energy mJ: latency 2000 sequential 361 ->
+    280 / 248 -> 218 / 0.215 -> 0.191 / 23 -> 16; small 100k 3594 -> 2042 (-43%) / 1233 -> 898 / 0.361 -> 0.272 /
+    1279 -> 797; small 1M 35456 -> 20037 (-43%) / 12110 -> 8922 (-26%) / 3.39 -> 2.57 (-24%) / 12676 -> 7724 (-39%);
+    media 1 GiB in 512 KB parts 9833 -> 9348 / 5969 -> 3452 (-42%) / 1.51 -> 0.87 (-43%) / 4896 -> 3834; media
+    256 MiB in 128 KB parts 2594 -> 2451 / 1504 -> 893 (-41%) / 0.388 -> 0.237 (-39%) / 1353 -> 987; mixed 4930 ->
+    4696 / 2982 -> 1734 (-42%) / 0.747 -> 0.435 (-42%) / 2538 -> 1911. Peak footprint MB: 3.8 -> 3.7, 19.5 -> 17.8,
+    54.6 -> 53.1, 17.0 -> 12.4, 8.7 -> 5.8, 14.8 -> 11.4. Throughput unchanged (815 -> 816 and 771 -> 782 MB/s: the
+    fake server sets the pace, so the saving shows as CPU). Client packets: latency 2000 = 2000, small 1M 8223 -> 8514
+    (+3.5%), media 512 KB 1569 -> 1310, 128 KB 684 -> 686, mixed 783 -> 693.
+  - Latency: p50 latency 1.501 -> 1.496 ms, small 1M 0.451 -> 0.412 ms, media parts 7.05 -> 7.01 ms. Two got worse:
+    small-call p99 0.743 -> 1.498 ms (small 100k 1.443 -> 1.515), and the mixed scenario's main-session probes p50
+    3.57 -> 4.07 ms (p99 10.49 -> 9.46). The p99 is `QUERY_DELAY` (1 ms) batching, not slower work: the faster
+    reactor now drains its socket and sleeps between the bench driver's bursts (reactor timer wake-ups 26-45 -> 195-258
+    per 1M calls, poll() returns 75 k -> 98 k), so a call issued then waits the 1 ms batching timer that a busy reactor
+    never armed; the share of calls under 0.5 ms grows (small 100k: 72-84% -> 77-91%) while 2-3.6% (was 0.4-1.4%) sit at
+    1.25-1.75 ms. It appears with the hot-path track's speed-up and comes and goes with load for its intermediate
+    commits (af93855: 1.43 ms in one invocation, 0.77 in the next); the baseline shows the same 1.4-1.5 ms p99 in some
+    small 100k rounds. An app far below 128 calls in flight is unaffected (an isolated call always waited
+    `QUERY_DELAY`). Left as is: `QUERY_DELAY` is tdlib's batching and fewer packets is the point of it. The mixed
+    probes' p50 also moves with the hot-path track alone (one invocation, 5 rounds: baseline 3.23, hot path e368d69
+    3.81, idle wake-ups alone 3.19, everything but the ping cadence 3.90, integrated 3.73 ms; p99 7.6-12.4 ms in
+    every build): those calls go to the one fake-server process that is streaming 512 MB to the workers at the same
+    MB/s, and the workers now need 42% fewer cycles for it; not isolated further, open for a phone measurement.
+  - Idle (`--parts idle`, 300 s quiet, per minute): process wake-ups online 35.6 (34.2) -> 5.6 (5.4), offline 6.0
+    (5.6) -> 3.4 (3.2), online with workers connected 43.2 (41.8) -> 8.6 (8.4); main thread online 60 -> 8.2 polls and
+    30 -> 4.0 packets; idle worker threads 1.2 -> 0.4 polls; CPU ms/min online 4.33 -> 0.75, energy 0.45 -> 0.08 mJ/min.
+    Whole runs: online 159 -> 29 client packets and 155 -> 25 pings; steady online (a call every 5 s for 180 s) 259 ->
+    84 wake-ups, 108 -> 36 packets, 91 -> 36 pings; steady offline 128 -> 84 wake-ups, packets and pings unchanged.
+  - Idle over real round trips (`run --suite nanogram-idle-links`, the integrated binary as orchestrator): process
+    wake-ups/min online on 3g 66.6 -> 5.8, offline on 3g 8.2 -> 3.6, online on satellite 96.4 -> 5.6, connected workers
+    on satellite 109.2 -> 8.0; whole-run pings online on 3g 159 -> 28.
+  - gzip_packed (`--parts gzip`, gunzip, MB/s of unpacked output and instructions per byte): 3 KB 404 -> 640 (40.3 ->
+    22.6), 18 KB 753 -> 1214 (24.1 -> 11.6), 39 KB 789 -> 1208 (22.2 -> 10.7), 152 KB 758 -> 1276 (21.0 -> 9.9), 381 KB
+    628 -> 1269 (20.6 -> 9.7), 1.5 MB 552 -> 1194 (20.6 -> 9.5).
+  - Size, aarch64-apple-ios archives with the same code generation and IPHONEOS_DEPLOYMENT_TARGET 26.0, linked
+    dead-stripped with every exported C function referenced: the engine alone `__text` 973,932 -> 932,776 B (miniz_oxide
+    gone, the new decrypt loop added; 50 -> 64 aese/aesd; `_inflate` imported from libz); all of the app's Rust, five
+    separately fat-LTO-ed archives (today's release) -> one archive: `__text` 4,298,328 -> 3,506,668 B (-792 KB),
+    `__TEXT` 4.85 -> 3.92 MB, duplicated std functions 100 -> 0.
+  - Profile of the integrated build (`sample`, 1 ms, reactor threads): small calls `recvfrom` 22.6%, the AES
+    decryption key schedule (`Aes256Dec::new`, per message) 10.4%, memmove 5.7%, SHA-256 4.6%, the event hand-off
+    (`semaphore_signal`) 4.5%; no SipHash, query-trace formatting or `getsockopt` left in the top. Media: SHA-256
+    (msg_key over the plaintext, hardware instructions) 51%, AES-IGE decryption (inlined into `decrypt_message`) 14%,
+    AES-CTR 10%, `recvfrom` 6.6%, `sendto` 5.9%, memmove 5.7%.
+
+- Ping cadence (8c05965): round-trip-grade liveness (tdlib's online timing: a ping every `max(2, 1.5·rtt + 1)` s, a
+  cut after 2.5 of those without a packet) only while an answer is awaited (a query, state or re-send request out), on
+  every session (`uses_fast_liveness` = `was_busy`; was `online || was_busy`). With nothing awaited the online main
+  session pings every 15 s (`ONLINE_IDLE_PING_INTERVAL`), cuts a connection silent for 33 s
+  (`ONLINE_IDLE_PING_DISCONNECT_DELAY`) and gives the server 35 s with every ping, also while busy
+  (`server_disconnect_delay`; Android's tgnet pings every 19 s with 35 s), so going idle needs no ping just to lengthen
+  the server's delay; every other session idles on the offline timing (60-65 s, 135-140 s) whether or not it is told
+  it is online, as tdlib's non-primary sessions do. The first query after idling takes a ping along (`refresh_busy`
+  before the ping decision in `flush_packet`), so a waiting request on a dead connection is still cut in about 5 s on
+  the main session and 7 s on the others. Why: on the owner's iPhone (build 202612021030) every connection pinged about
+  every 2 s while the app was in front, so the cellular radio never idled. Tests: `session::tests::ping_cadence`
+  (9 tests on a fake clock); `online_mode_pings_faster` and
+  `a_session_receiving_answers_pings_no_more_than_the_server_needs` follow the new contract. Docs:
+  `docs/protocol-coverage.md` L01, L02, L03, L05, README, `docs/swift-integration.md`. Measured at integration (above):
+  the online main session 30 -> 4 pings a minute, on 3g and satellite as well.
+
 - Idle wake-ups (`docs/protocol-coverage.md` §18, W01-W04; 98e2521, 3d17648, 53c73c6, 3c6f736, f1b5e2d, 3193330,
   9e060e4, 23fce2e). An idle engine's reactor threads wake only for work that is due: usage reports ride on turns the thread
   is awake for (W01; was a wake-up 2 s after every pong and small answer); a thread without an open connection

@@ -4,7 +4,7 @@ Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 (t
 Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS
 (`third-party/mtproto-engine`) and Nanogram for macOS (through the iOS core). History of changes:
 [CHANGELOG.md](CHANGELOG.md). Format: docs/fork-records.md in klaipher/nanogram. Last checked against
-`git diff 39ca2bc4..nanogram --stat`: 2026-12-02.
+`git diff 39ca2bc4..nanogram --stat`: 2026-12-03 (after the integration of the Rust-core tracks).
 
 ### Benchmark instrumentation and the Nanogram baseline
 - What: `mtproto-bench` measures what the app pays: each client process reports the kernel's own counters
@@ -151,3 +151,22 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
   in CHANGELOG.md), and the early-send block in `drive`. A change to `probe_timeout` moves when W03 starts sampling
   (`pong_late_after` is its round-trip part). A change to `may_ping`/`ping_due_at` changes what W04 sends early: rerun
   `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for` and `--suite nanogram-idle`.
+
+### Ping cadence: round-trip pings only while an answer is awaited
+- What: `Session::uses_fast_liveness` is `was_busy` alone (Telegram's: `online || was_busy`): tdlib's online timing (a
+  ping every `max(2, 1.5·rtt + 1)` s) runs only while a query, state or re-send request is out. With nothing awaited the
+  online main session pings every 15 s (`ONLINE_IDLE_PING_INTERVAL`) and cuts after 33 s without a packet
+  (`ONLINE_IDLE_PING_DISCONNECT_DELAY`); every other session idles on the offline timing (60-65 s, 135-140 s), online or
+  not. The online main session gives the server 35 s with every ping, also while busy (`server_disconnect_delay`). The
+  first query after idling takes a ping along (`refresh_busy` before the ping decision in `flush_packet`).
+- Why: battery: the owner's iPhone (build 202612021030) pinged on every connection about every 2 s while the app was in
+  front, so the cellular radio never idled. Integrated numbers: CHANGELOG.md (online main thread 30 -> 4 pings a minute).
+- Where: `crates/mtproto-core/src/session/mod.rs` (`ONLINE_IDLE_PING_INTERVAL`, `ONLINE_IDLE_PING_DISCONNECT_DELAY`,
+  `uses_fast_liveness`, `idles_online`, `ping_disconnect_delay`, `server_disconnect_delay`, `ping_may_delay`,
+  `ping_must_delay`, `server_ping_interval`, `flush_packet`), `crates/mtproto-core/src/session/ping_cadence_tests.rs`,
+  `docs/protocol-coverage.md` L01/L02/L03/L05, README, `docs/swift-integration.md`; commit 8c05965.
+- Upstream: partly (could be offered as is; it deliberately leaves tdlib's online timing, which upstream mirrors).
+- Sync: `cargo test -p mtproto-core --lib session::tests::ping_cadence`; the idle wake-ups' W04 sends pings early through
+  `may_ping`/`ping_due_at`, so a change to either side reruns `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for`
+  and `mtproto-bench run --suite nanogram-idle`. The Swift side keeps transfer sessions offline (klaipher/nanogram
+  `Download.swift`), so on iOS only the main session is ever told it is online.

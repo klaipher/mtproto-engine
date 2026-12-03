@@ -407,7 +407,8 @@ Every wake-up of a reactor thread that does nothing the protocol or the app need
 can also keep the device from its deepest idle). Measured with `mtproto-bench run --suite nanogram-idle` and
 `--suite nanogram-idle-links` (the bench's `bench-stats` counters name each thread's poll() returns and why); the
 numbers are in the fork's CHANGELOG.md. None of these changes delays anything a protocol bound covers, and none
-touches when pings are due; W03 cuts a silent far end that took the bytes up to about half a round trip later.
+touches when pings are due (that is L01's ping cadence, also the fork's; W04 follows it through `may_ping` and
+`ping_due_at`); W03 cuts a silent far end that took the bytes up to about half a round trip later.
 
 | ID | Condition | tdlib | MtProtoKit | Rust engine | Tests | Δ |
 |---|---|---|---|---|---|---|
