@@ -181,14 +181,20 @@ AES-256 change).
   small answer). W02: a thread without an open connection sleeps until its nearest deadline, an hour at most
   (`MAX_IDLE_WAIT`), or a command (was: every 60 s); with one open it keeps the 60 s cap; a deadline that is not a
   finite number gets the cap of its kind, and a failed wake-up clears `wake_pending` (2026-12-03, RUST-WK-R4: a
-  deadline absurdly far gave kevent a timeout it refuses, and the worker retried every 50 ms). W03: while a ping waits, the probe samples the kernel send queue every
-  0.25 s until it has drained, from the start for 16 KB or more and for less from when its TCP ACK is due
-  (`rtt + max(2·rttvar, 0.25 s)`) or the pong is late by the measured round trips, whichever comes first (was: from
-  the ping until every pong); a change is dated when a sample sees it, so L08 still waits a probe timeout after the
-  drain. (2026-12-03, RUST-WK-R3: sampling only from the late pong cut a silent far end up to 4·rttvar, or after a
-  latency spike a second probe timeout, later; now up to `max(2·rttvar, 0.25 s)` after its ACK.) W04: on a turn its thread is awake for, an idle session (no answer awaited, nothing read in that
-  turn) sends its ping once one may go and it is due within the last quarter of its interval, and its acks once due
-  within a quarter of `ACK_DELAY`. Bench suite `nanogram-idle-links` (the idle scenarios on the 3g and satellite links).
+  deadline absurdly far gave kevent a timeout it refuses, and the worker retried every 50 ms). W03: while a ping
+  waits, the probe samples the kernel send queue until it has drained: every 0.25 s from the start for 16 KB or more;
+  for less once when its TCP ACK is due (`rtt + max(2·rttvar, 0.25 s)`) or the pong is late by the measured round
+  trips, whichever comes first, and if it has not drained by then every 0.25 s once the pong is late (was: every
+  0.25 s from the ping until every pong); a change is dated when a sample sees it, so L08 still waits a probe timeout
+  after the drain. (2026-12-03, RUST-WK-R3: sampling only from the late pong cut a silent far end up to 4·rttvar, or
+  after a latency spike a second probe timeout, later; now its drain is seen `rtt + max(2·rttvar, 0.25 s)` after the
+  ping when its ACK came by then, which is `max(2·rttvar, 0.25 s)` after an ACK one round trip after the ping, up to
+  `rtt` more behind a TCP-terminating proxy that ACKs at once; an ACK later than that, coming with a late pong, is
+  seen once the pong is late or at the probe's deadline, as before, so such a pong costs one wake-up, not one every
+  0.25 s as 03697e0 had it.) W04: on a turn its thread is awake for, an idle session (no answer awaited, nothing read
+  in that turn) sends its ping once one may go and it is due within the last quarter of its interval, and its acks
+  once due within a quarter of `ACK_DELAY`. Bench suite `nanogram-idle-links` (the idle scenarios on the 3g and
+  satellite links).
 - Why: the owner (2026-12-02): measure everything, enable every optimisation; every wake-up takes the CPU out of
   idle, and idle time is most of an app's life. Numbers: CHANGELOG.md.
 - Where: `crates/mtproto-engine/src/worker.rs` (`poll_wait`, `next_wait`, `shrink`), `session_runtime.rs`
@@ -202,8 +208,10 @@ AES-256 change).
   `next_deadline`s, `next_backlog_sample_at` in `Session::poll_timeout` (and
   `note_outbound_backlog` dating a change at `now`: an earlier date cuts slow live links, see the 2026-12-03 review
   in CHANGELOG.md), and the early-send block in `drive`. A change to `probe_timeout` or the round-trip estimate
-  moves when W03 starts sampling (`small_backlog_sample_after`: the expected ACK time, or `pong_late_after`, the probe
-  timeout's round-trip part, if sooner); rerun `ping_on_a_link`'s tests. A change to `may_ping`/`ping_due_at` changes what W04 sends early: rerun
+  moves when W03 samples a small backlog (once at `small_backlog_sample_after`: the expected ACK time, or
+  `pong_late_after`, the probe timeout's round-trip part, if sooner; then from `pong_late_after` only); rerun
+  `ping_on_a_link`'s tests, `a_late_pong_that_brings_its_ack_costs_one_wake_up_at_most` among them. A change to
+  `may_ping`/`ping_due_at` changes what W04 sends early: rerun
   `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for` and `--suite nanogram-idle`. Upstream may add
   time-based steps to `drive`: a session without a link must announce each in `next_deadline`, or its thread sleeps
   through it; the explorer's `Violation::Unannounced` check catches a missing one (run `explorer_long`; the one open

@@ -7,7 +7,8 @@ their date when the app repositories pin them. What differs from upstream: [NANO
 ## Unreleased
 
 - Follow-ups of the 2026-12-03 review of lost work (findings RUST-WK-R3, RUST-WK-R4, RUST-X-01, RUST-X-02, RUST-HP-13
-  and the review of 5768cb6; 03697e0, f12f6d2, 3bf9e75, 1ed5567, and this records commit):
+  and the review of 5768cb6; 03697e0, f12f6d2, 3bf9e75, 1ed5567, 404384e (records); 6c0e3a9 and the records commit
+  after it from the review of these follow-ups):
   - W02 (f12f6d2, RUST-WK-R4): a reactor thread without a link sleeps until its nearest deadline but an hour at most
     (`MAX_IDLE_WAIT`), and a deadline that is not a finite number gets the cap of its kind. A deadline absurdly far
     (e.g. a huge host time difference feeding a temporary key's rotation) reached kevent as `tv_sec = i64::MAX`
@@ -37,10 +38,13 @@ their date when the app repositories pin them. What differs from upstream: [NANO
     0.5 s with rtt_peak 6 s 16.0 -> 8.75 s; a query's ping at rtt 2 s, rtt_peak 6 s 12.0 -> 10.25 s (the busy
     cadence's pings woke it sooner); rtt = rttvar = 0.4 s 4.25 -> 3.45 s (ACK plus probe timeout 2.65 s); rtt 0.3 s,
     rttvar 0.3 s, rtt_peak 0.9 s 3.25 -> 2.65 s; steady 0.3 / 0.6 / 1.0 / 2.0 s 1.45 / 2.05 / 3.25 / 6.25 -> 1.45 /
-    2.00 / 3.00 / 5.50 s (fc25d08 1.50 / 1.90 / 2.75 / 5.25). Cost: a pong later than `rtt + max(2·rttvar, 0.25 s)`
-    but not yet late takes one wake-up (link model at 2 s: pongs at 2.3-2.9 s; at 0.6 s: 0.9 s), a pong on time none.
-    Benchmark, `bench/nanogram-perf.sh --parts idle` from the 08366b6 tree with 03697e0 as the candidate (App Store
-    code generation, 5 rounds, 10 at a time; M4 shared with other agents, load 4-27), and `run --suite
+    2.00 / 3.00 / 5.50 s (fc25d08 1.50 / 1.90 / 2.75 / 5.25). Cost, a pong on time none; a pong later than
+    `rtt + max(2·rttvar, 0.25 s)` but not yet late took one wake-up only when its TCP ACK came one round trip after
+    the ping and only the pong was late (a slow server). When the delay is on the path (a latency spike, bufferbloat
+    either way) the ACK comes with the pong, and 03697e0 took a wake-up every 0.25 s from the first sample until it
+    came, up to 28 for one pong (corrected by the review of these follow-ups; 6c0e3a9 bounds it to one, next
+    bullet). Benchmark, `bench/nanogram-perf.sh --parts idle` from the 08366b6 tree with 03697e0 as the candidate
+    (App Store code generation, 5 rounds, 10 at a time; M4 shared with other agents, load 4-27), and `run --suite
     nanogram-idle-links` with the same two binaries in parallel; process wake-ups per minute of the 300 s quiet
     window, median (range), a -> b: nanogram-idle online 5.4 (5.2-5.4) -> 5.4 (5.2-5.8), offline 3.2 (3.0-3.2) -> 3.0
     (3.0-3.2), connected workers 8.4 (8.0-8.6) -> 8.2 (8.2-8.8); whole runs: packets and pings equal in every scenario
@@ -49,11 +53,33 @@ their date when the app repositories pin them. What differs from upstream: [NANO
     online on satellite 6.4 (6.4-6.8) -> 6.0 (5.8-6.6), connected workers on satellite 7.8 (7.4-8.0) -> 8.2
     (7.8-8.6), run packets 61 (61-65) -> 64 (61-64), pings 41 (41-45) -> 43 (41-43). The satellite scenarios again with
     8 rounds, all 32 runs at once: online 5.4 (4.8-5.6) -> 5.4 (5.2-6.0), connected workers 7.4 (7.4-7.6) -> 7.6
-    (7.4-7.8), pings the same in every round (41 or 43). Within run-to-run noise, so the change stays: netsim
-    terminates TCP on loopback, so the queue drains at once and a pong is rarely later than the new first sample on
-    these links. Tests: `a_silent_far_end_is_cut_a_probe_timeout_after_the_ack_on_jittery_links_and_after_spikes`
-    (five links, idle and busy pings; failed on the old code: the idle spike cut at 16.0 s against a bound of 8.76 s);
-    `ping_on_a_link` can start from any round-trip state and from an idle ping.
+    (7.4-7.8), pings the same in every round (41 or 43). Within run-to-run noise, but this A/B cannot show W03's
+    cost either way: netsim is a user-space proxy on 127.0.0.1, so the client's kernel send queue drains at loopback
+    speed, `probe_drained` is set before any timer sample, and a small backlog is never sampled on a timer in the
+    bench (review of these follow-ups); only the session link model measures it. Tests:
+    `a_silent_far_end_is_cut_a_probe_timeout_after_the_ack_on_jittery_links_and_after_spikes` (five links, idle and
+    busy pings; failed on the old code: the idle spike cut at 16.0 s against a bound of 8.76 s); `ping_on_a_link` can
+    start from any round-trip state and from an idle ping.
+  - W03 bounded (6c0e3a9, the review of these follow-ups): a small backlog that has not drained at its first sample
+    (`small_backlog_sample_after`) is sampled again only once the pong is late, as at 23fce2e (`next_backlog_sample_at`;
+    the reviewer's proposal). So a late pong whose ACK comes with it costs at most the one wake-up of an ACK on time.
+    Session link model, an idle ping, the ACK coming with the pong, wake-ups before it, 23fce2e / 03697e0 / 6c0e3a9:
+    rtt 0.5 s, rttvar 0.1 s, rtt_peak 6 s, pong at 1.05 s 0 / 2 / 1, at 2.05 s 0 / 6 / 1, at 4.05 s 0 / 14 / 1, at
+    7.55 s 0 / 28 / 1 (rtt_peak decays only ×0.9 a sample, so after a spike this held for many pings: up to
+    `(1.5·rtt_peak - rtt - 0.25) / 0.25` wake-ups each); rtt 0.5 s, rttvar 0.25 s, rtt_peak 3 s, pong at 4.05 s
+    0 / 13 / 1; rtt = rttvar = 0.4 s, pong at 1.85 s 0 / 3 / 1; a query's ping at rtt 2 s, rtt_peak 6 s, pong at
+    7.55 s 2 / 23 / 3 (the busy cadence's own wake-ups included; with the ACK on time 2 / 3 / 3). The cut of a far end
+    that took the bytes and never answers: as at 03697e0 when its ACK came by the first sample (16.0 -> 8.75 s, 4.25 ->
+    3.45 s, 12.0 -> 10.25 s, the steady links unchanged); as at 23fce2e when it came later, the drain then seen once
+    the pong is late or at the probe's deadline (rtt 0.5 s, rtt_peak 6 s, the ACK at 1 or 2 s: 16.0 s, 03697e0 9.25 or
+    10.25 s; rtt = rttvar = 0.4 s, the ACK at 2 s: 4.50 s, 03697e0 4.45 s). The bound is now stated after the expected
+    ACK time: the drain is seen `rtt + max(2·rttvar, 0.25 s)` after the ping, `max(2·rttvar, 0.25 s)` after the ACK
+    when it comes one round trip after the ping, up to `rtt` more behind a TCP-terminating proxy that ACKs at once.
+    Not benchmarked: the netsim A/B above cannot exercise small-backlog samples, and 6c0e3a9 never samples more often
+    than 03697e0. Test first: `a_late_pong_that_brings_its_ack_costs_one_wake_up_at_most` (five links, idle and busy
+    pings: with its ACK no more wake-ups than with the ACK on time, at most one when idle; a silent far end with a
+    late ACK cut within two probe timeouts); it failed on 03697e0 (the idle spike, pong at 1.15 s: 2 wake-ups
+    against 1).
   - Bench (1ed5567, RUST-X-01): `nanogram/upload-512k` (256 MiB in 512 KB parts) and `nanogram/upload-128k` (64 MiB in
     128 KB parts), 4 worker sessions x 3 parts, in `--suite nanogram` before `mixed`, as the hot-path review measured
     them in a scratch copy; its numbers are now in the hot-path entry below. Checked with `--parts cpu --rounds 2
@@ -79,7 +105,11 @@ their date when the app repositories pin them. What differs from upstream: [NANO
     protocol-coverage §18), README "Threading" and "Nanogram baseline".
   Run: `cargo test --workspace --no-fail-fast` 1120 passed, 0 failed, 2 ignored (`http_named_addresses`, the loopback
   flake recorded below, passed this time); `explorer_long` (debug test profile, 128 seeds x 40 steps) 0 failing, the
-  known class in 13 seeds; clippy clean for the changed code.
+  known class in 13 seeds; clippy clean for the changed code. After 6c0e3a9: `cargo test -p mtproto-core --lib` 551
+  passed; `cargo test --workspace --no-fail-fast` 1119 passed, 2 failed, 2 ignored, at host load 20-30, both failures
+  in loopback setup with no engine code involved: `http_named_addresses` ("the accept queue never filled", failed again
+  in 3 reruns) and netsim's `tunnels_hold_the_whole_link_and_then_let_it_resume` (connect reset by peer; passed 3 of 3
+  reruns); `explorer_quick` and `explorer_drain_quick` pass; clippy shows nothing new.
 
 - AES-256 per message with the ARMv8 AES instructions (5768cb6; RUST-HP-09; owner 2026-12-03: do it, unsafe NEON in
   the fork approved). Every MTProto 2.0 message has its own AES-256 key and IV (`message_key_v2`: two SHA-256 over the
@@ -281,17 +311,17 @@ their date when the app repositories pin them. What differs from upstream: [NANO
   before the first round trip), so a far end that takes the bytes and never answers is cut at most about half a round
   trip later than at fc25d08 (corrected 2026-12-03, RUST-WK-R3: that holds only for a steady link; the cut came up to
   4·rttvar after the TCP ACK later on a jittery link and, after a latency spike, a second probe timeout later, since
-  only the turn at the probe's deadline saw the drain; 03697e0 samples from the expected ACK time instead, see the
-  first entry above). `nanogram-idle-links`, 23fce2e / 6e75f66 / fc25d08 in one invocation, App Store code
-  generation, 5 rounds, process wake-ups per minute, median (best), M4 host at load 2-6: online on 3g 32.2 (31.8) /
-  31.8 (30.6) / 66.2 (65.8), offline on 3g 3.4 (3.2) / 3.2 (3.0) / 7.8 (7.6), online on satellite 32.2 (31.4) / 32.2
-  (31.2) / 96.0 (95.0), connected workers on satellite 34.2 (33.6) / 34.4 (33.6) / 110.0 (107.0); main-thread timer
-  wake-ups on 3g 30.2 / 29.8 / 61.2 (3g's stalls make a few pongs late); packets and pings equal. `nanogram-idle`
-  (23fce2e / 6e75f66): reactor polls, timer wake-ups, packets and pings identical in every steady round, the idle
-  windows within the noise. Busy paths (`--suite nanogram`, 5 rounds): instructions within 0.3 % (A/A noise up to
-  1.1 %: latency 362.2 / 362.2 M, small 1M 35216 / 35306 M, media 512 KB 9882 / 9883 M, mixed 4960 / 4951 M), packets
-  equal. netsim terminates TCP on loopback, so its send queue drains at once and only the link model shows the
-  real-link part.
+  only the turn at the probe's deadline saw the drain; 03697e0 samples once at the expected ACK time, and 6c0e3a9 again
+  only once the pong is late, see the first entry above). `nanogram-idle-links`, 23fce2e / 6e75f66 / fc25d08 in one
+  invocation, App Store code generation, 5 rounds, process wake-ups per minute, median (best), M4 host at load 2-6:
+  online on 3g 32.2 (31.8) / 31.8 (30.6) / 66.2 (65.8), offline on 3g 3.4 (3.2) / 3.2 (3.0) / 7.8 (7.6), online on
+  satellite 32.2 (31.4) / 32.2 (31.2) / 96.0 (95.0), connected workers on satellite 34.2 (33.6) / 34.4 (33.6) / 110.0
+  (107.0); main-thread timer wake-ups on 3g 30.2 / 29.8 / 61.2 (3g's stalls make a few pongs late); packets and pings
+  equal. `nanogram-idle` (23fce2e / 6e75f66): reactor polls, timer wake-ups, packets and pings identical in every steady
+  round, the idle windows within the noise. Busy paths (`--suite nanogram`, 5 rounds): instructions within 0.3 % (A/A
+  noise up to 1.1 %: latency 362.2 / 362.2 M, small 1M 35216 / 35306 M, media 512 KB 9882 / 9883 M, mixed 4960 / 4951
+  M), packets equal. netsim terminates TCP on loopback, so its send queue drains at once and only the link model shows
+  the real-link part.
 
 - Hot path of the Rust core: less CPU for the same work, no protocol change (branch `nanogram/hotpath`).
   `bench/nanogram-perf.sh --candidate` against the baseline a54fb84, 5 rounds, median, Apple M4 at load
