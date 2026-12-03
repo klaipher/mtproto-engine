@@ -1299,7 +1299,14 @@ fn online_mode_pings_faster() {
     h.session.set_online(true, h.now);
     h.flush_all();
     h.advance(3.0);
-    let packet = h.flush().expect("ping due");
+    assert!(h.flush().is_none(), "with nothing awaited the online main session pings on its idle cadence");
+    h.advance(ONLINE_IDLE_PING_INTERVAL - 3.0);
+    let packet = h.flush().expect("idle ping due");
+    assert!(packet.find(ids::PING_DELAY_DISCONNECT).is_some());
+    h.session.send(QueryId(1), query_body(1), QueryOptions::default(), h.now);
+    h.flush_all();
+    h.advance(3.0);
+    let packet = h.flush().expect("while an answer is awaited a ping is due every round trip");
     assert!(packet.find(ids::PING_DELAY_DISCONNECT).is_some());
 }
 
@@ -3704,10 +3711,13 @@ fn a_large_answer_is_acknowledged_with_the_request_it_prompts() {
     h.sent_query(&packets[0], 2);
 }
 
-fn pings_while_reading(online: bool) -> (usize, f64) {
+fn pings_while_reading(online: bool, awaiting: bool) -> (usize, f64) {
     let mut h = Harness::new();
     h.sync();
     h.session.set_online(online, h.now);
+    if awaiting {
+        h.sent_one(1);
+    }
     let mut pings = 0;
     for _ in 0..200 {
         h.advance(0.1);
@@ -3723,10 +3733,13 @@ fn pings_while_reading(online: bool) -> (usize, f64) {
 
 #[test]
 fn a_session_receiving_answers_pings_no_more_than_the_server_needs() {
-    let (pings, interval) = pings_while_reading(false);
+    let (pings, interval) = pings_while_reading(false, false);
     assert!(pings <= (20.0 / interval).ceil() as usize + 1, "{pings} pings in 20 s while answers kept arriving");
-    let (online, _) = pings_while_reading(true);
-    assert!(online >= 8, "the online main session keeps its round-trip cadence: {online} pings in 20 s");
+    let (online, _) = pings_while_reading(true, true);
+    assert!(online >= 8, "awaiting an answer, the online main session pings every round trip: {online} in 20 s");
+    let (idle, _) = pings_while_reading(true, false);
+    let most = (20.0 / ONLINE_IDLE_PING_INTERVAL).ceil() as usize + 1;
+    assert!(idle <= most, "with nothing awaited it keeps its idle cadence: {idle} pings in 20 s");
 }
 
 #[test]
@@ -5132,6 +5145,9 @@ mod announced_answer_cases;
 
 #[path = "coverage_tests.rs"]
 mod coverage;
+
+#[path = "ping_cadence_tests.rs"]
+mod ping_cadence;
 
 /// A server msg_id far in the future (a clock glitch the session recovered from) does not raise the
 /// floor of reported update losses past what the server's clock allows: a later loss is still reported.
