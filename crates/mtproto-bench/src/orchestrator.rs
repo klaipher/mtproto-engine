@@ -224,6 +224,28 @@ pub fn nanogram_suite() -> Vec<Scenario> {
             "perfect",
         ),
         scenario(
+            "nanogram/upload-512k",
+            iphone(ClientArgs {
+                total_bytes: 256 * 1024 * 1024,
+                part_size: 512 * 1024,
+                sessions: 4,
+                session_concurrency: 3,
+                ..base("upload")
+            }),
+            "perfect",
+        ),
+        scenario(
+            "nanogram/upload-128k",
+            iphone(ClientArgs {
+                total_bytes: 64 * 1024 * 1024,
+                part_size: 128 * 1024,
+                sessions: 4,
+                session_concurrency: 3,
+                ..base("upload")
+            }),
+            "perfect",
+        ),
+        scenario(
             "nanogram/mixed",
             iphone(ClientArgs {
                 total_bytes: 512 * 1024 * 1024,

@@ -15,8 +15,9 @@
 #           "a" as "b": the noise floor of every metric on this host today.
 # Parts:    cpu      mtproto-bench run --suite nanogram (latency 2000 sequential calls, small 100k and 1M calls
 #                    with 128 in flight, media 1 GB in 512 KB parts and 256 MB in 128 KB parts over 4 worker
-#                    sessions x 3 in flight, mixed = media 512 MB + 50 calls/s on the main session); rounds run
-#                    one at a time, the builds' order alternating (a b, b a, ...).
+#                    sessions x 3 in flight, uploads 256 MB in 512 KB parts and 64 MB in 128 KB parts the same
+#                    way, mixed = media 512 MB + 50 calls/s on the main session); rounds run one at a time, the
+#                    builds' order alternating (a b, b a, ...).
 #           idle     mtproto-bench run --suite nanogram-idle: main session online/offline plus 4 worker sessions
 #                    set up as the app sets them up (idle disconnect after 60 s) or kept connected, 300 s quiet
 #                    after one call each; steady = one call every 5 s for 180 s, online and offline. Per-thread
