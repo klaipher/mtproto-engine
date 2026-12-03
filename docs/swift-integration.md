@@ -103,13 +103,15 @@ Files (`PKG/`):
 - Manual rebuild: `sh core-xprojects/mtproto-engine/mtproto-engine/build.sh submodules/telegram-ios/third-party/mtproto-engine core-xprojects/mtproto-engine/build submodules/telegram-ios/submodules/MTProtoRustEngine`
   (needs `cargo` on `PATH` or in `~/.cargo/bin`).
 - Tests: `cd PKG && swift test` (builds TelegramCore once, several minutes cold; then seconds).
-- iOS (Bazel): `third-party/mtproto-engine/BUILD` builds `mtproto_core` and `mtproto_engine` as
-  `rust_library` and `mtproto_engine_ffi_archive` as `rust_static_library` with pinned
-  `-Copt-level=3 -Ccodegen-units=1 -Cpanic=abort` and **no LTO**, from the `mtproto_engine_crates`
-  crate_universe repository pinned `=` to `Cargo.lock` (`MODULE.bazel`; `--cfg aes_armv8`, sha2's
-  `asm` feature and `-Copt-level=3` for the crates with non-generic hot code are applied there by
-  hand). `scripts/verify-ios-link.sh <unstripped binary>` checks
-  one shared std and the ARMv8 AES / SHA-256 backends. The mapping tests run as the host `swift_test`
+- iOS (Bazel): `third-party/mtproto-engine/BUILD` builds `mtproto_core`, `mtproto_engine` and
+  `mtproto_engine_ffi` as `rust_library` with pinned `-Copt-level=3 -Ccodegen-units=1 -Cpanic=abort`
+  and no `-Clto` of their own, from the `mtproto_engine_crates` crate_universe repository pinned `=`
+  to `Cargo.lock` (`MODULE.bazel`; `--cfg aes_armv8`, sha2's `asm` feature and `-Copt-level=3` for
+  the crates with non-generic hot code are applied there by hand). The app links them through ONE
+  Rust archive with every other Rust library of the app (Nanogram:
+  `//third-party/nanogram-rust:nanogram_rust_archive`), which `release_arm64` builds with fat LTO
+  (rules_rust `lto=fat`). `scripts/verify-ios-link.sh <unstripped binary>` checks one std (crate
+  hashes and duplicated std functions) and the ARMv8 AES / SHA-256 backends. The mapping tests run as the host `swift_test`
   `//submodules/MTProtoRustEngine:MTProtoRustEngineMappingTests`. Linking the engine costs
   +435,385 bytes of `release_arm64` `.ipa` and +853,904 bytes of `TelegramUIFramework` (measured
   2026-10-02 against `a4dc711011`).

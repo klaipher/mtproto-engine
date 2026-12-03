@@ -1,15 +1,17 @@
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_static_library")
+load("@rules_rust//rust:defs.bzl", "rust_library")
 
 # Pinned, not inherited: rules_rust follows the compilation mode, so under
 # --configuration=debug_* the engine would otherwise build at -Copt-level=0. The third-party crates
 # with hot non-generic code (sha2, sha1, miniz_oxide, num-bigint, ...) get the same pin through
 # crate annotations in MODULE.bazel.
 #
-# NO -Clto, deliberately. Every rust_static_library in the app embeds the same std object
-# members, and ld64 pulls an archive member only to resolve a still-undefined symbol, so the
-# app links ONE std shared by wallet-engine, tlottie and this engine. LTO would internalize std
-# into this archive's objects and duplicate it.
+# No archive of its own (Nanogram): the C ABI crate is a rust_library linked into ONE app-wide
+# Rust archive, //third-party/nanogram-rust:nanogram_rust_archive, with the app's other Rust
+# libraries. Release builds pass rules_rust `lto=fat`, which LTO-s every rust_static_library and
+# would give each archive its own internalized std (and a duplicate `_rust_eh_personality`); one
+# archive gets fat LTO across the engine, its crates and a single std. That BUILD file has the
+# measurements. No -Clto here: rules_rust adds it to the archive in release.
 #
 # -Cpanic=abort: a panic cannot unwind across `extern "C"` anyway.
 _ENGINE_RUSTC_FLAGS = [
@@ -57,8 +59,10 @@ rust_library(
     ],
 )
 
-rust_static_library(
-    name = "mtproto_engine_ffi_archive",
+# The C ABI (crates/mtproto-ffi/include/mtproto_engine.h). Its #[no_mangle] exports reach the app
+# through //third-party/nanogram-rust:nanogram_rust_archive, which links this crate.
+rust_library(
+    name = "mtproto_engine_ffi",
     crate_name = "mtproto_engine_ffi",
     crate_root = "crates/mtproto-ffi/src/lib.rs",
     srcs = glob(["crates/mtproto-ffi/src/**/*.rs"]),
@@ -69,6 +73,7 @@ rust_static_library(
         ":mtproto_engine",
         "@mtproto_engine_crates//:zeroize",
     ],
+    visibility = ["//third-party/nanogram-rust:__pkg__"],
 )
 
 # Same module name as the macOS MTProtoEngineFFI.xcframework, so the Swift wrapper's
@@ -78,6 +83,6 @@ objc_library(
     module_name = "MTProtoEngineFFI",
     enable_modules = True,
     hdrs = ["crates/mtproto-ffi/include/mtproto_engine.h"],
-    deps = [":mtproto_engine_ffi_archive"],
+    deps = ["//third-party/nanogram-rust:nanogram_rust_archive"],
     visibility = ["//visibility:public"],
 )

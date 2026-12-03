@@ -28,3 +28,17 @@ Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtprot
 - Sync: `cargo test --workspace` (feature unification turns `bench-stats` on through `mtproto-bench`, so
   `tests/bench_stats.rs` runs); keep the two `packet_sent()` calls in `flush_output` and the `record_poll` block in
   `Worker::run` when upstream changes them; `bench/nanogram-perf.sh --aa --parts cpu --rounds 1` still runs.
+
+### Bazel: the FFI crate is a rust_library in the app's single Rust archive
+- What: `BUILD` no longer has `mtproto_engine_ffi_archive` (`rust_static_library`); `mtproto_engine_ffi` is a
+  `rust_library`, and `MTProtoEngineFFI` links `//third-party/nanogram-rust:nanogram_rust_archive`, the iOS app's one
+  Rust archive (engine, wallet-engine, tlottie, tinyasr, tinylid). `scripts/verify-ios-link.sh` also fails when
+  non-generic std functions are defined more than 10 times over (separately LTO-ed archives: about 100; one archive: 0;
+  no LTO: 3). `bench/nanogram-pgo.sh` measures profile-guided optimisation with Cargo (it changes no build).
+- Why: the App Store build passes rules_rust `lto=fat`, which LTO-s every `rust_static_library`, so five archives
+  carried five internalized std copies and ld warned about a duplicate `_rust_eh_personality` (measured +750 KB of
+  `__text` against one archive; the engine's own code is the same either way).
+- Where: `BUILD`, `scripts/verify-ios-link.sh`, `docs/swift-integration.md` (iOS bullet), `bench/nanogram-pgo.sh`.
+- Upstream: no (the BUILD refers to a Nanogram package; Telegram-iOS links the engine its own way).
+- Sync: when upstream changes `BUILD`, keep `mtproto_engine_ffi` a `rust_library` with the
+  `//third-party/nanogram-rust:__pkg__` visibility and `MTProtoEngineFFI`'s dependency on that archive.
