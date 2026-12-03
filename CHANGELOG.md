@@ -6,6 +6,81 @@ their date when the app repositories pin them. What differs from upstream: [NANO
 
 ## Unreleased
 
+- Follow-ups of the 2026-12-03 review of lost work (findings RUST-WK-R3, RUST-WK-R4, RUST-X-01, RUST-X-02, RUST-HP-13
+  and the review of 5768cb6; 03697e0, f12f6d2, 3bf9e75, 1ed5567, and this records commit):
+  - W02 (f12f6d2, RUST-WK-R4): a reactor thread without a link sleeps until its nearest deadline but an hour at most
+    (`MAX_IDLE_WAIT`), and a deadline that is not a finite number gets the cap of its kind. A deadline absurdly far
+    (e.g. a huge host time difference feeding a temporary key's rotation) reached kevent as `tv_sec = i64::MAX`
+    through mio; kevent refuses 2^32 - 1 s or more with EINVAL at once (host probe), and `Worker::run` logged an
+    error and retried every 50 ms until the deadline changed, which the 60 s cap before W02 made impossible. A
+    wake-up that failed now clears `wake_pending`, so the next command wakes the worker; kept set, it stopped every
+    later wake-up. The session explorer checks W02's contract: a session without a link that is driven a millisecond
+    or more before the deadline it announced, with no command, packet or lookup in between, must not change its
+    state or tell the host anything but usage (`Violation::Unannounced`; a mutant dropping the reconnect attempt from
+    `next_deadline` fails `explorer_quick` in 4 of 6 seeds). It found one open class, counted apart as
+    `auto-probe-retry-between-tcp-attempts`: an Auto session between TCP attempts, its TCP failed twice or more,
+    starts its next HTTP probe round on the first drive after `probe_retry_at`, but `auto_deadline` announces
+    `probe_retry_at` only while a silent connection is open, so the round waits for the next TCP attempt (up to
+    29.5 s in `explorer_long` seed 3; in 13 to 19 of 128 seeds). Not changed here: announcing it costs a wake-up per
+    probe round on a network that blocks TCP, an owner decision (battery against fallback latency); mostly older than
+    W02, since the reconnect backoffs (30 s at most) stayed under its 60 s cap, but a failed key handshake's backoff
+    reaches 72 s. Tests: `a_huge_or_non_finite_deadline_still_gives_a_wait_kevent_takes`
+    and `a_failed_wake_up_does_not_stop_the_next_one` (new), `a_thread_without_connections_sleeps_until_its_deadline_or_a_command`
+    (7200 s is an hour now); all three failed on the old code.
+  - W03 (03697e0, RUST-WK-R3): a ping's small backlog (< 16 KB) is first sampled when its TCP ACK is due,
+    `rtt + max(2·rttvar, 0.25 s)` after the ping, or once the pong is late if that is sooner
+    (`small_backlog_sample_after`); a drain is still dated when a sample sees it. 23fce2e sampled only once the pong
+    was late (`max(rtt + 4·rttvar, 1.5·rtt_peak)`), so a far end that took the bytes and never answered was cut up to
+    4·rttvar after the ACK later on a jittery link and, after a latency spike (rtt_peak decays only ×0.9 a round
+    trip), a second probe timeout later: the records' "about half a round trip" held only for a steady link. Session
+    link model (the ACK one round trip after the ping), cut after the ping, 23fce2e -> 03697e0: an idle ping at rtt
+    0.5 s with rtt_peak 6 s 16.0 -> 8.75 s; a query's ping at rtt 2 s, rtt_peak 6 s 12.0 -> 10.25 s (the busy
+    cadence's pings woke it sooner); rtt = rttvar = 0.4 s 4.25 -> 3.45 s (ACK plus probe timeout 2.65 s); rtt 0.3 s,
+    rttvar 0.3 s, rtt_peak 0.9 s 3.25 -> 2.65 s; steady 0.3 / 0.6 / 1.0 / 2.0 s 1.45 / 2.05 / 3.25 / 6.25 -> 1.45 /
+    2.00 / 3.00 / 5.50 s (fc25d08 1.50 / 1.90 / 2.75 / 5.25). Cost: a pong later than `rtt + max(2·rttvar, 0.25 s)`
+    but not yet late takes one wake-up (link model at 2 s: pongs at 2.3-2.9 s; at 0.6 s: 0.9 s), a pong on time none.
+    Benchmark, `bench/nanogram-perf.sh --parts idle` from the 08366b6 tree with 03697e0 as the candidate (App Store
+    code generation, 5 rounds, 10 at a time; M4 shared with other agents, load 4-27), and `run --suite
+    nanogram-idle-links` with the same two binaries in parallel; process wake-ups per minute of the 300 s quiet
+    window, median (range), a -> b: nanogram-idle online 5.4 (5.2-5.4) -> 5.4 (5.2-5.8), offline 3.2 (3.0-3.2) -> 3.0
+    (3.0-3.2), connected workers 8.4 (8.0-8.6) -> 8.2 (8.2-8.8); whole runs: packets and pings equal in every scenario
+    but one round (connected workers 61/41 -> 63/43 once), steady online wake-ups 78 -> 76, offline 81 -> 77;
+    nanogram-idle-links online on 3g 5.6 (5.4-6.2) -> 5.4 (5.4-5.8), offline on 3g 3.4 (3.2-3.8) -> 3.6 (3.2-3.8),
+    online on satellite 6.4 (6.4-6.8) -> 6.0 (5.8-6.6), connected workers on satellite 7.8 (7.4-8.0) -> 8.2
+    (7.8-8.6), run packets 61 (61-65) -> 64 (61-64), pings 41 (41-45) -> 43 (41-43). The satellite scenarios again with
+    8 rounds, all 32 runs at once: online 5.4 (4.8-5.6) -> 5.4 (5.2-6.0), connected workers 7.4 (7.4-7.6) -> 7.6
+    (7.4-7.8), pings the same in every round (41 or 43). Within run-to-run noise, so the change stays: netsim
+    terminates TCP on loopback, so the queue drains at once and a pong is rarely later than the new first sample on
+    these links. Tests: `a_silent_far_end_is_cut_a_probe_timeout_after_the_ack_on_jittery_links_and_after_spikes`
+    (five links, idle and busy pings; failed on the old code: the idle spike cut at 16.0 s against a bound of 8.76 s);
+    `ping_on_a_link` can start from any round-trip state and from an idle ping.
+  - Bench (1ed5567, RUST-X-01): `nanogram/upload-512k` (256 MiB in 512 KB parts) and `nanogram/upload-128k` (64 MiB in
+    128 KB parts), 4 worker sessions x 3 parts, in `--suite nanogram` before `mixed`, as the hot-path review measured
+    them in a scratch copy; its numbers are now in the hot-path entry below. Checked with `--parts cpu --rounds 2
+    --only nanogram/upload` (2/2 runs each, about 0.97 s and 0.29 s client CPU per run, 10 s wall for eight runs).
+  - Tests and comments from the review of 5768cb6 (3bf9e75): `AesIgeDecryptor::decrypt_in_place` in pieces on both
+    backends (the ARMv8 in-place write-back's removal, mutant M7, survived every test; it and the portable one now
+    fail two), `fuzz/README.md` (the crates no longer forbid unsafe code), `verify-ios-link.sh` check 2's comment
+    (with fat LTO, `AesCtr::apply` inlined into `mtproto_engine` would count 0 in AES-CTR: a false FAIL only).
+  - Records: RUST-X-02, NANOGRAM-CHANGES' codegen check rewritten for the `aes_armv8` loop: read linked or object
+    code (`otool -tV`), never `rustc --emit asm` of a fat-LTO profile (pre-LTO code: with the earlier loop a
+    byte-scalarised XOR, now a byte-by-byte msg_key comparison that the linked code does with one CMEQ); how to build
+    the fat-LTO iOS archive with Cargo (`cargo rustc --crate-type staticlib`: `cargo build` also makes the rlib and
+    then leaves the staticlib without LTO); where the loop lives (`decrypt_message` without LTO, inlined into
+    `Session::handle_packet` in the fat-LTO iOS archive, its own function in the bench binary) and what it must look
+    like (checked 2026-12-03, rustc 1.99.1: 13 AESE, 7 TBL, 14 AESD, 26 AESIMC, no fmov, mov.d or umov in the loop).
+    RUST-HP-13 closed, decided not to do: the earlier loop's byte-lane (`umov.b`) write-back of the chaining blocks
+    at each 256-byte piece affected no-LTO builds only, no release build, and the no-LTO gain held (media 512 KB 6782
+    -> 4955 M cycles; that A/B is the correctness reviewer's, the benchmark reviewer's failed for lack of disk); the
+    `aes_armv8` loop replaced it, with two `str q` at each piece in both builds (no `umov.b`, now part of the codegen
+    check). Seen in the same check, not measured: the fat-LTO code also spills the two chaining blocks across the hash
+    call as one STP/LDP pair whatever `IgeDecryptor`'s field order (the pattern `repr(C)` was meant to avoid,
+    2.13 against 2.05 cycles/byte in 5768cb6's measurement); NANOGRAM-CHANGES says so. Also: the W03 bound (above,
+    protocol-coverage §18), README "Threading" and "Nanogram baseline".
+  Run: `cargo test --workspace --no-fail-fast` 1120 passed, 0 failed, 2 ignored (`http_named_addresses`, the loopback
+  flake recorded below, passed this time); `explorer_long` (debug test profile, 128 seeds x 40 steps) 0 failing, the
+  known class in 13 seeds; clippy clean for the changed code.
+
 - AES-256 per message with the ARMv8 AES instructions (5768cb6; RUST-HP-09; owner 2026-12-03: do it, unsafe NEON in
   the fork approved). Every MTProto 2.0 message has its own AES-256 key and IV (`message_key_v2`: two SHA-256 over the
   msg_key and two 36-byte slices of the auth key), so every message needs its own key schedule. What ran per message
@@ -204,7 +279,10 @@ their date when the app repositories pin them. What differs from upstream: [NANO
   fc25d08, none at 6e75f66 or 23fce2e. 23fce2e dates every change when a sample sees it (as fc25d08) and samples a
   small backlog every 0.25 s once the pong is late (`pong_late_after`, the probe timeout less 0.25 s; from the start
   before the first round trip), so a far end that takes the bytes and never answers is cut at most about half a round
-  trip later than at fc25d08. `nanogram-idle-links`, 23fce2e / 6e75f66 / fc25d08 in one invocation, App Store code
+  trip later than at fc25d08 (corrected 2026-12-03, RUST-WK-R3: that holds only for a steady link; the cut came up to
+  4·rttvar after the TCP ACK later on a jittery link and, after a latency spike, a second probe timeout later, since
+  only the turn at the probe's deadline saw the drain; 03697e0 samples from the expected ACK time instead, see the
+  first entry above). `nanogram-idle-links`, 23fce2e / 6e75f66 / fc25d08 in one invocation, App Store code
   generation, 5 rounds, process wake-ups per minute, median (best), M4 host at load 2-6: online on 3g 32.2 (31.8) /
   31.8 (30.6) / 66.2 (65.8), offline on 3g 3.4 (3.2) / 3.2 (3.0) / 7.8 (7.6), online on satellite 32.2 (31.4) / 32.2
   (31.2) / 96.0 (95.0), connected workers on satellite 34.2 (33.6) / 34.4 (33.6) / 110.0 (107.0); main-thread timer
@@ -223,7 +301,12 @@ their date when the app repositories pin them. What differs from upstream: [NANO
   (-26%; -40% in an earlier run with more P-core time), 2.14 -> 1.64 s, 2.74 -> 1.90 J; 256 MiB in 128 KB parts
   1794 -> 1320 M cycles, 0.88 -> 0.59 J; mixed 3360 -> 2341 M cycles; 2000 sequential calls 390 -> 308 M
   instructions; gunzip -1.6 to -2.0% instructions per byte. Idle wake-ups, polls and packets unchanged
-  (nanogram-idle, 40 s windows).
+  (nanogram-idle, 40 s windows). Uploads (added 2026-12-03, RUST-X-01: the review of 2026-12-03 measured them in a
+  scratch copy of the suite, now `nanogram/upload-512k` and `nanogram/upload-128k` in it, 1ed5567; 6 alternated
+  rounds, paired, M4): 256 MiB in 512 KB parts, baseline -> this track, instructions -6.4%, cycles -9.0%, CPU -11.3%,
+  peak footprint 24.1 -> 20.7 MB; 4a60403 alone -3.3% instructions, -3.0% cycles, -4.5% CPU; 0356924's encryption
+  -6.7% cycles. 64 MiB in 128 KB parts, baseline -> this track: CPU -2.1% (better in only 3 of 6 rounds, so within
+  the noise), energy -14.6%, wake-ups +31%.
   - 0356924: AES-IGE keeps its chaining values in vector registers (byte-wise XOR, one `eor.16b`, instead of a
     u128 XOR through two general-purpose registers on the serial critical path; decryption 2.94 -> 2.11
     cycles/byte, encryption 3.09 -> 2.22); `decrypt_message` decrypts straight from the packet into the

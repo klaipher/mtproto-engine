@@ -83,8 +83,24 @@ AES-256 change).
 - Upstream: yes (pure speed-up, no format or behaviour change).
 - Sync: `cargo test -p mtproto-core --lib crypto:: message::`
   (`piecewise_decrypt_and_hash_matches_one_pass_reference`, `decryptor_in_pieces_matches_one_shot`); if upstream
-  touches `decrypt_message`, keep the check order. Codegen check: the decrypt loop of `aes_ige_decrypt` in an
-  `aarch64` release build has no `fmov`/`mov.d` between the `aesd`/`aesimc` chains.
+  touches `decrypt_message`, keep the check order. Codegen check (rewritten 2026-12-03, RUST-X-02, for the
+  `aes_armv8` loop of the next entry): look at the MTProto 2.0 decrypt loop, `AesIgeDecryptor::decrypt`, which is
+  inlined into `message::decrypt_message` without LTO and on through it into `Session::handle_packet` in the fat-LTO
+  iOS archive (the bench binary keeps `decrypt_message` as a function), and at `aes_ige_decrypt` (MTProto 1.0 and the
+  handshake), which has the same loop. Read linked or object code, never `rustc --emit asm` of a fat-LTO profile: that
+  listing is the code before LTO, not what ships (with the earlier loop it showed a byte-scalarised XOR loop; with this
+  one the AES loop matches, but the msg_key comparison there is a byte-by-byte loop that exits early, one CMEQ in the
+  linked code). `--emit asm` without LTO agrees with the object. Fat LTO, as the App Store build: `RUSTFLAGS="--cfg aes_armv8 -Ctarget-cpu=apple-a12"
+  cargo +1.99.1 rustc -p mtproto-ffi --profile nanogram-ios --target aarch64-apple-ios --crate-type staticlib`
+  (`cargo build` also makes the rlib and then leaves the staticlib without LTO, one object per crate), then `otool
+  -tV` the archive; without LTO: `cargo +1.99.1 rustc -p mtproto-core --profile nanogram-ios-nolto --target
+  aarch64-apple-ios -- --emit obj` and `otool -tV` the object in `deps/`. Expect in that function 13 AESE and 7 TBL
+  (the key expansion), 14 AESD and 26 AESIMC (13 for the decryption keys, 13 in the loop), and a loop body of `ldr q`,
+  `eor`, 13 AESD+AESIMC pairs, AESD, `eor`, `str q` with no `fmov`, `mov.d` or `umov` in it. At each 256-byte piece
+  (the msg_key hash runs between pieces) both builds store the two chaining blocks with two `str q`, no `umov.b`
+  (RUST-HP-13: the earlier loop wrote them back byte by byte in no-LTO builds); the fat-LTO code also spills them
+  across the hash call as one STP and reloads them with one LDP (2026-12-03, rustc 1.99.1: no-LTO `decrypt_message`
+  462 instructions, fat-LTO iOS archive `Session::handle_packet`, bench binary `decrypt_message` 539).
 
 ### AES-256 per message with the ARMv8 AES instructions (key schedule in registers, IGE state in Vd)
 - What: `crypto::aes_armv8` (aarch64, little-endian), the crate's only `unsafe` (`lib.rs`: `#![deny(unsafe_code)]`, was
@@ -108,11 +124,14 @@ AES-256 change).
   `single_blocks_match_rustcrypto_for_random_keys`, `mtproto_sample_known_answer_with_every_backend_and_in_pieces`,
   `every_backend_matches_the_reference_for_random_inputs`), and once with `RUSTFLAGS=-Ctarget-feature=-aes` for the
   runtime-detected path. If upstream touches `aes_ige.rs`, keep the dispatch to `aes_armv8` and the `aes` crate as the
-  fallback. Codegen check (`nanogram-ios` profile): `decrypt_message` has 13 AESE, 7 TBL and 26 AESIMC, no round
-  key stored before the expansion ends, and in the decrypt loop the previous plaintext block is the destination of the
-  first AESD;
-  `IgeDecryptor` keeps `repr(C)` with the keys between `c_prev` and `p_prev` (side by side, LLVM saves them with one
-  STP and the next 256-byte piece's LDP stalls the chain).
+  fallback. Codegen check (how to get the code: the previous entry's Sync): the function holding the decrypt loop has
+  13 AESE, 7 TBL and 26 AESIMC, no round key stored before the expansion ends, and in the decrypt loop the previous
+  plaintext block is the destination of the first AESD;
+  `IgeDecryptor` keeps `repr(C)` with the keys between `c_prev` and `p_prev` (side by side, LLVM saved them with one
+  STP and the next 256-byte piece's LDP stalled the chain). That holds where the decryptor stays in memory (no LTO);
+  in the fat-LTO code (2026-12-03, rustc 1.99.1) LLVM also spills the two blocks across the msg_key hash call as one
+  STP/LDP pair whatever the field order, a cost the 2.13 against 2.05 cycles/byte measurement may not cover (not
+  measured on its own).
 
 ### Query-trace log lines only for a host that keeps them (`mt_engine_set_log_filter`)
 - What: `EngineCallbacks::log_enabled(level)` (default true); `SessionRuntime::log_query_trace` asks it before
@@ -159,27 +178,36 @@ AES-256 change).
 - What: an idle engine's reactor threads wake only for work that is due (`docs/protocol-coverage.md` §18). W01: data
   usage rides on turns the thread is awake for anyway; a session wakes up just to report it only for its first report,
   16 KB or more, or another interface kind than the last report named, 60 s at most (was: 2 s after every ping and
-  small answer). W02: a thread without an open connection sleeps until its nearest deadline or a command (was: every
-  60 s); with one open it keeps the 60 s cap. W03: while a ping waits, the probe samples the kernel send queue every
-  0.25 s until it has drained, from the start for 16 KB or more and for less only once the pong is late by the
-  measured round trips (was: from the ping until every pong); a change is dated when a sample sees it, so L08 still
-  waits a probe timeout after the drain. W04: on a turn its thread is awake for, an idle session (no answer awaited, nothing read in that
+  small answer). W02: a thread without an open connection sleeps until its nearest deadline, an hour at most
+  (`MAX_IDLE_WAIT`), or a command (was: every 60 s); with one open it keeps the 60 s cap; a deadline that is not a
+  finite number gets the cap of its kind, and a failed wake-up clears `wake_pending` (2026-12-03, RUST-WK-R4: a
+  deadline absurdly far gave kevent a timeout it refuses, and the worker retried every 50 ms). W03: while a ping waits, the probe samples the kernel send queue every
+  0.25 s until it has drained, from the start for 16 KB or more and for less from when its TCP ACK is due
+  (`rtt + max(2·rttvar, 0.25 s)`) or the pong is late by the measured round trips, whichever comes first (was: from
+  the ping until every pong); a change is dated when a sample sees it, so L08 still waits a probe timeout after the
+  drain. (2026-12-03, RUST-WK-R3: sampling only from the late pong cut a silent far end up to 4·rttvar, or after a
+  latency spike a second probe timeout, later; now up to `max(2·rttvar, 0.25 s)` after its ACK.) W04: on a turn its thread is awake for, an idle session (no answer awaited, nothing read in that
   turn) sends its ping once one may go and it is due within the last quarter of its interval, and its acks once due
   within a quarter of `ACK_DELAY`. Bench suite `nanogram-idle-links` (the idle scenarios on the 3g and satellite links).
 - Why: the owner (2026-12-02): measure everything, enable every optimisation; every wake-up takes the CPU out of
   idle, and idle time is most of an app's life. Numbers: CHANGELOG.md.
 - Where: `crates/mtproto-engine/src/worker.rs` (`poll_wait`, `next_wait`, `shrink`), `session_runtime.rs`
   (`usage_deadline`, `holds_link`, the early-send block before `flush_output` in `drive`), `session_http.rs`
-  (`pending_usage`), `crates/mtproto-core/src/session/mod.rs` (`next_backlog_sample_at` and `pong_late_after`
-  in `poll_timeout`, `BACKLOG_SAMPLE_MIN_BYTES`, `sends_early`, `send_early`, `EARLY_SEND_SHARE`), `crates/mtproto-bench/src/orchestrator.rs`, README "Threading",
+  (`pending_usage`), `crates/mtproto-core/src/session/mod.rs` (`next_backlog_sample_at`,
+  `small_backlog_sample_after` and `pong_late_after` in `poll_timeout`, `BACKLOG_SAMPLE_MIN_BYTES`, `sends_early`, `send_early`, `EARLY_SEND_SHARE`), `crates/mtproto-bench/src/orchestrator.rs`, README "Threading",
   `docs/protocol-coverage.md` §18.
 - Upstream: candidate, no protocol change (W04 only ever moves a ping earlier). Offer W01-W03 first.
-- Sync: keep the tests named in §18. On conflicts keep `poll_wait`'s rule in `Worker::run` (the cap only with an open
-  link), `usage_deadline` in both `next_deadline`s, `next_backlog_sample_at` in `Session::poll_timeout` (and
+- Sync: keep the tests named in §18. On conflicts keep `poll_wait`'s rule in `Worker::run` (60 s with an open link,
+  `MAX_IDLE_WAIT` without, the non-finite case) and `wake_unless_pending` in `lib.rs`, `usage_deadline` in both
+  `next_deadline`s, `next_backlog_sample_at` in `Session::poll_timeout` (and
   `note_outbound_backlog` dating a change at `now`: an earlier date cuts slow live links, see the 2026-12-03 review
-  in CHANGELOG.md), and the early-send block in `drive`. A change to `probe_timeout` moves when W03 starts sampling
-  (`pong_late_after` is its round-trip part). A change to `may_ping`/`ping_due_at` changes what W04 sends early: rerun
-  `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for` and `--suite nanogram-idle`.
+  in CHANGELOG.md), and the early-send block in `drive`. A change to `probe_timeout` or the round-trip estimate
+  moves when W03 starts sampling (`small_backlog_sample_after`: the expected ACK time, or `pong_late_after`, the probe
+  timeout's round-trip part, if sooner); rerun `ping_on_a_link`'s tests. A change to `may_ping`/`ping_due_at` changes what W04 sends early: rerun
+  `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for` and `--suite nanogram-idle`. Upstream may add
+  time-based steps to `drive`: a session without a link must announce each in `next_deadline`, or its thread sleeps
+  through it; the explorer's `Violation::Unannounced` check catches a missing one (run `explorer_long`; the one open
+  class, `auto-probe-retry-between-tcp-attempts`, is counted apart).
 
 ### Ping cadence: round-trip pings only while an answer is awaited
 - What: `Session::uses_fast_liveness` is `was_busy` alone (Telegram's: `online || was_busy`): tdlib's online timing (a
