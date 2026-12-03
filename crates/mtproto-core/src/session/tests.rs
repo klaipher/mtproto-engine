@@ -478,11 +478,44 @@ struct LinkRun {
 /// before the session's timers run and after its flush, as `SessionRuntime::drive` does. The pong arrives
 /// `pong_after` s after the ping, or never.
 fn ping_on_a_link(rtt: f64, backlog: impl Fn(f64) -> usize, turns: &[f64], pong_after: Option<f64>) -> LinkRun {
+    ping_on(harness_with_rtt(rtt), Ping::WithQuery, backlog, turns, pong_after)
+}
+
+/// Which ping `ping_on` waits for: one a query takes along (the session is then busy: round-trip liveness,
+/// a read timeout of 3.5 round-trip estimates) or the idle session's own (offline timing, 135 s).
+#[derive(Clone, Copy, Debug)]
+enum Ping {
+    WithQuery,
+    Idle,
+}
+
+/// A session that measured a `rtt` s round trip with `rtt_var` of variation and a recent peak of `rtt_peak`
+/// (a spike decays only ×0.9 a sample, so it lingers through many idle pings).
+fn harness_with_link(rtt: f64, rtt_var: f64, rtt_peak: f64) -> Harness {
     let mut h = harness_with_rtt(rtt);
+    h.session.rtt_var = rtt_var;
+    h.session.rtt_peak = rtt_peak;
+    h
+}
+
+/// `ping_on_a_link` for a session in any state (`harness_with_link`) and either kind of ping.
+fn ping_on(
+    mut h: Harness,
+    ping: Ping,
+    backlog: impl Fn(f64) -> usize,
+    turns: &[f64],
+    pong_after: Option<f64>,
+) -> LinkRun {
     let timeout = h.session.probe_timeout();
-    h.session.send(QueryId(1), query_body(1), QueryOptions::default(), h.now);
+    match ping {
+        Ping::WithQuery => h.session.send(QueryId(1), query_body(1), QueryOptions::default(), h.now),
+        Ping::Idle => {
+            let due = h.session.ping_due_at().expect("an idle connection pings");
+            h.advance((due - h.now.mono).max(0.0) + 0.01);
+        }
+    }
     let packets = h.flush_all();
-    let since = h.session.unanswered_ping_since().expect("a ping went out with the query");
+    let since = h.session.unanswered_ping_since().expect("a ping went out");
     let queued = backlog(h.now.mono - since);
     h.session.note_outbound_backlog(Some(queued), h.now);
     let pong_at = pong_after.map_or(f64::INFINITY, |after| since + after);
@@ -520,10 +553,10 @@ fn ping_on_a_link(rtt: f64, backlog: impl Fn(f64) -> usize, turns: &[f64], pong_
     }
 }
 
-/// While a ping waits, a small backlog (a ping and its acks) is sampled only once the pong is late by the
-/// round trips measured so far (`1.5 × rtt_peak` or `rtt + 4 × rttvar`, the probe timeout less 0.25 s): a
-/// pong on time ends the wait first, so on a 300-600 ms link the samples cost a wake-up or two per ping for
-/// nothing. A backlog that never leaves is still cut a probe timeout after the ping. A backlog of
+/// While a ping waits, a small backlog (a ping and its acks) is sampled only from when its TCP ACK is due
+/// (`rtt + max(2 × rttvar, 0.25 s)`) or the pong is late by the round trips measured so far (`1.5 × rtt_peak`
+/// or `rtt + 4 × rttvar`, the probe timeout less 0.25 s), whichever comes first: a pong on time ends the wait
+/// first, so on a 300-600 ms link earlier samples cost a wake-up or two per ping for nothing. A backlog that never leaves is still cut a probe timeout after the ping. A backlog of
 /// `BACKLOG_SAMPLE_MIN_BYTES` or more (an upload drains a little at a time), and any backlog before the
 /// first round trip is measured, is sampled every 0.25 s from the start.
 #[test]
@@ -585,6 +618,53 @@ fn a_late_pong_on_a_slow_link_gets_a_probe_timeout_after_the_drain() {
             silent.timeout
         );
         assert!(cut <= rtt + silent.timeout + 0.5, "turns at {turns:?}: cut only {cut:.3} s after the ping");
+    }
+}
+
+/// A small backlog is first sampled when its TCP ACK is due, `rtt + max(2·rttvar, BACKLOG_SAMPLE_INTERVAL)`
+/// after the ping, unless the pong is late sooner. Sampling it only once the pong was late dated the drain
+/// `pong_late_after` after the ping, so a far end that took the bytes and never answers was cut that much
+/// later: 4·rttvar on a jittery link (rtt = rttvar = 0.4 s: 4.25 s after the ping, now 3.45 s), and after a
+/// latency spike, which decays only ×0.9 a round trip, up to a second probe timeout, as the drain was first
+/// seen by the turn at the probe's deadline (an idle ping, rtt 0.5 s, rtt_peak 6 s: 16.0 s, now 8.75 s; with
+/// a query out at rtt 2 s the busy cadence's pings woke it sooner: 12.0 s, now 10.25 s). A pong on time
+/// still costs no wake-up, and a late one is still given a probe timeout after the drain.
+#[test]
+fn a_silent_far_end_is_cut_a_probe_timeout_after_the_ack_on_jittery_links_and_after_spikes() {
+    for (ping, rtt, rtt_var, rtt_peak, late_pong) in [
+        (Ping::Idle, 0.5, 0.0, 6.0, 6.0),
+        (Ping::WithQuery, 2.0, 0.0, 6.0, 6.0),
+        (Ping::WithQuery, 0.4, 0.4, 0.4, 1.5),
+        (Ping::WithQuery, 0.3, 0.3, 0.9, 1.2),
+        (Ping::Idle, 0.3, 0.3, 0.3, 1.2),
+    ] {
+        let link = || harness_with_link(rtt, rtt_var, rtt_peak);
+        let acked = |after: f64| if after < rtt { 120 } else { 0 };
+        let case = format!("{ping:?} ping, rtt {rtt} s, rttvar {rtt_var} s, peak {rtt_peak} s");
+        let on_time = ping_on(link(), ping, acked, &[], Some(rtt));
+        assert_eq!(on_time.cut_after, None, "{case}");
+        assert_eq!(on_time.wakes, 0, "{case}: a pong on time costs no wake-up");
+        let late = ping_on(link(), ping, acked, &[], Some(late_pong));
+        assert_eq!(
+            late.cut_after, None,
+            "{case}: pong {late_pong} s after the ping, probe timeout {:.3} s",
+            late.timeout
+        );
+        let silent = ping_on(link(), ping, acked, &[], None);
+        let cut = silent.cut_after.expect("a far end that took the bytes and never answers is cut");
+        assert!(
+            cut >= rtt + silent.timeout,
+            "{case}: cut {:.3} s after the drain, the probe timeout is {:.3} s",
+            cut - rtt,
+            silent.timeout
+        );
+        let bound = rtt + silent.timeout + (2.0 * rtt_var).max(BACKLOG_SAMPLE_INTERVAL) + 0.01;
+        assert!(
+            cut <= bound,
+            "{case}: cut {cut:.3} s after the ping, {:.3} s after the drain plus the probe timeout of {:.3} s",
+            cut - rtt - silent.timeout,
+            silent.timeout
+        );
     }
 }
 

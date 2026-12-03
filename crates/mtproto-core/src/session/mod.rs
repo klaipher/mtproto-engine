@@ -73,9 +73,10 @@ pub const BACKLOG_SAMPLE_INTERVAL: f64 = 0.25;
 /// While a ping waits for its pong and the kernel send queue has not drained in this wait, it is sampled
 /// every `BACKLOG_SAMPLE_INTERVAL` from the start when it held this much at the last sample: a larger
 /// backlog may drain a little at a time (an upload). A smaller one (a ping and its acks) is sampled only
-/// once the pong is late (`Session::pong_late_after`): a pong on time ends the wait first, so earlier
-/// samples only woke the thread a time or two per ping on a 300-600 ms link. A change is dated when a
-/// sample sees it, never earlier, so the probe still waits a probe timeout after the drain (L08).
+/// from when its TCP ACK is due or the pong is late, whichever comes first
+/// (`Session::small_backlog_sample_after`): a pong on time ends the wait first, so earlier samples only woke
+/// the thread a time or two per ping on a 300-600 ms link. A change is dated when a sample sees it, never
+/// earlier, so the probe still waits a probe timeout after the drain (L08).
 pub const BACKLOG_SAMPLE_MIN_BYTES: usize = 16 * 1024;
 pub const DROPPED_ANSWER_LIMIT: usize = 8 * 1024 * 1024;
 pub const DROPPED_ANSWER_WINDOW: f64 = 10.0;
@@ -1266,8 +1267,8 @@ impl Session {
 
     /// When the kernel send queue is next sampled on a timer of its own while a ping waits for its pong (W03):
     /// every `BACKLOG_SAMPLE_INTERVAL` until it has drained in this wait, for a backlog under
-    /// `BACKLOG_SAMPLE_MIN_BYTES` only once the pong is late. A drain is dated when a sample sees it, so
-    /// fewer samples only ever move the probe's deadline later.
+    /// `BACKLOG_SAMPLE_MIN_BYTES` only from `small_backlog_sample_after` on. A drain is dated when a sample sees
+    /// it, so fewer samples only ever move the probe's deadline later.
     fn next_backlog_sample_at(&self) -> Option<f64> {
         if self.probe_drained {
             return None;
@@ -1276,7 +1277,18 @@ impl Session {
         if self.outbound_backlog? >= BACKLOG_SAMPLE_MIN_BYTES {
             return Some(next);
         }
-        Some(next.max(self.unanswered_ping_since()? + self.pong_late_after()))
+        Some(next.max(self.unanswered_ping_since()? + self.small_backlog_sample_after()))
+    }
+
+    /// How long after a ping a small backlog (the ping and its acks) is first sampled: when its TCP ACK is due by
+    /// the round trips measured so far, `rtt + max(2·rttvar, BACKLOG_SAMPLE_INTERVAL)`, or once the pong is late
+    /// if that comes first. A pong on time ends the wait before it. Waiting for the late pong instead dated the
+    /// drain up to `4·rttvar` (a jittery link) or `1.5·rtt_peak - rtt` (after a spike, which decays only ×0.9 a
+    /// round trip) after the ACK, and the probe cut a far end that took the bytes and never answers that much
+    /// later; once that reached the probe timeout, only the turn at the probe's deadline saw the drain and the
+    /// cut came a second probe timeout later (review 2026-12-03, RUST-WK-R3).
+    fn small_backlog_sample_after(&self) -> f64 {
+        (self.rtt + (2.0 * self.rtt_var).max(BACKLOG_SAMPLE_INTERVAL)).min(self.pong_late_after())
     }
 
     pub fn unanswered_ping_since(&self) -> Option<f64> {
