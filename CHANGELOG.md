@@ -1,10 +1,46 @@
 # mtproto-engine (Nanogram fork) changelog
 
 Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nanogram for macOS. Base: Telegram's
-39ca2bc4. Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then are moved under
-their date when the app repositories pin them. What differs from upstream: [NANOGRAM-CHANGES.md](NANOGRAM-CHANGES.md).
+39ca2bc4 + Telegram-Android 13.4.4 0ba93d87. Newest first. Fork-only commits; entries for new work go on top under
+`## Unreleased`, then are moved under their date when the app repositories pin them. What differs from upstream:
+[NANOGRAM-CHANGES.md](NANOGRAM-CHANGES.md).
 
 ## Unreleased
+
+- Telegram-Android 13.4.4's engine merged (2026-12-06; merge e21ef94 of upstream 0ba93d87, branch
+  `android/init-flags`: 39ca2bc4 plus ac0c5e9 and 0ba93d8). No conflicts; the base is now 39ca2bc4 + Telegram-Android
+  13.4.4 0ba93d87, and our changes against it are the same as they were against 39ca2bc4 (`git diff` of both, hunk
+  offsets aside).
+  - ac0c5e9: new C function `mt_set_init_connection_flags(flags)`, bits the host adds to every initConnection of every
+    engine in the process (Telegram Android sets 1024 on an emulator); bits 0 and 1 (proxy, params) stay the
+    engine's. Additive, no layout change, ABI version stays 5. The Nanogram apps do not call it, so the flags they
+    send are unchanged.
+  - 0ba93d8: a racer started for a slow connect that has not connected after `RACE_STALL_AFTER` (2 s), while the
+    primary has not connected either, is dropped (its address counts as failed for this session, with no
+    `AddressResult`) and the next best address is raced at once; a racer whose connect fails at once now marks its
+    address failed too. Before, the racer held the only racer slot until the 12 s connect timeout, so an address that
+    swallows SYNs behind a dead primary cost the whole timeout. Test:
+    `engine::a_stalled_racer_gives_way_to_the_next_address`.
+  - Against the idle wake-ups (W01-W04): no conflict, and none of the wake-ups they removed comes back. The rotation
+    runs only while a session is connecting (primary and racer open, neither TCP-connected, no racer check), so the
+    session holds a link (the worker's 60 s cap applies, not W02's hour) and `race_deadline` announces the step
+    (`started_at + RACE_STALL_AFTER` in place of the connect timeout); the explorer's `Unannounced` check covers
+    sessions without a link and is not involved. A session with an established connection, or with none, never meets
+    the condition, so idle cost is unchanged. W01: a racer that never connected sent and received nothing, so dropping
+    it adds no usage to report. W03 and W04 act on established connections only. New cost, upstream's as merged:
+    while every address swallows SYNs and the session wants a connection, the racer rotates every 2 s with no
+    back-off, and it does not stop by itself (at the primary's connect timeout the racer is swapped in and a new one
+    starts). Reactor counters (feature `bench-stats`; one online main session with a call queued, three addresses that
+    swallow SYNs, 40 s window, one run each): 10 timer wake-ups before the merge, 24 after. Whether a stalled racer
+    should back off is left open.
+  - Run: `cargo test -p mtproto-engine --offline --locked` on the merged tree: the library tests (68 passed, 1 ignored;
+    the session explorers among them) and 27 of the 53 integration test binaries pass (`engine` with the new test,
+    `coverage_gaps`, `drain`, `host_stream_stranding`, the `http*` binaries up to `http_route_check_hedged`,
+    `idle_cost`, `paused_cost`, `pfs_idle_cost`, `key_destroy`, `pfs_host_keys`, `pfs_review`, `route_memory`,
+    `web_routes`, `web_route_resilience`); the others were not run (the whole suite runs in real time and takes over
+    15 minutes). `coverage_gaps::a_clock_set_far_off_is_corrected_by_the_server` failed once in 12 runs at host load
+    14 (two `bad_msg_notification`s where it expects one; one local address, so no racer) and passed the other 11.
+    `mtproto-core` built as a dependency; the `mtproto-core` and `mtproto-ffi` tests were not run.
 
 - Follow-ups of the 2026-12-03 review of lost work (findings RUST-WK-R3, RUST-WK-R4, RUST-X-01, RUST-X-02, RUST-HP-13
   and the review of 5768cb6; 03697e0, f12f6d2, 3bf9e75, 1ed5567, 404384e (records); 6c0e3a9 and the records commit

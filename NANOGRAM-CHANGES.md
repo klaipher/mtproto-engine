@@ -1,11 +1,13 @@
 # How this mtproto-engine differs from Telegram's
 
-Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 (the commit Telegram-iOS 13.5 and
-Nanogram iOS pinned before the fork). Ours: branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS
+Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 + Telegram-Android 13.4.4 0ba93d87
+(39ca2bc4: the commit Telegram-iOS 13.5 and Nanogram iOS pinned before the fork; 0ba93d87, upstream branch
+`android/init-flags`: the engine Telegram-Android 13.4.4 released, 39ca2bc4 plus ac0c5e9 and 0ba93d8, merged
+2026-12-06). Ours: branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS
 (`third-party/mtproto-engine`) and Nanogram for macOS (through the iOS core). History of changes:
 [CHANGELOG.md](CHANGELOG.md). Format: docs/fork-records.md in klaipher/nanogram. Last checked against
-`git diff 39ca2bc4..nanogram --stat`: 2026-12-03 (after the integration of the Rust-core tracks; then the ARMv8
-AES-256 change).
+`git diff 0ba93d87..nanogram --stat`: 2026-12-06 (after the merge of 0ba93d87; the same changes as against 39ca2bc4
+before it).
 
 ### Benchmark instrumentation and the Nanogram baseline
 - What: `mtproto-bench` measures what the app pays: each client process reports the kernel's own counters
@@ -215,7 +217,10 @@ AES-256 change).
   `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for` and `--suite nanogram-idle`. Upstream may add
   time-based steps to `drive`: a session without a link must announce each in `next_deadline`, or its thread sleeps
   through it; the explorer's `Violation::Unannounced` check catches a missing one (run `explorer_long`; the one open
-  class, `auto-probe-retry-between-tcp-attempts`, is counted apart).
+  class, `auto-probe-retry-between-tcp-attempts`, is counted apart). Upstream's 0ba93d8 (merged 2026-12-06) added one
+  for sessions with a link: a racer for a slow connect gives way after `RACE_STALL_AFTER`, announced in
+  `race_deadline`. It does not touch W01-W04, but while every address swallows SYNs it wakes the thread every 2 s for
+  as long as the session wants a connection (CHANGELOG.md, 2026-12-06).
 
 ### Ping cadence: round-trip pings only while an answer is awaited
 - What: `Session::uses_fast_liveness` is `was_busy` alone (Telegram's: `online || was_busy`): tdlib's online timing (a
