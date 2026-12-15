@@ -2279,7 +2279,7 @@ impl SessionRuntime {
         }
     }
 
-    /// The session's query trace, one `Info` line per entry, each formatted once into one buffer with
+    /// The session's query trace, one line per entry (`Info`, or `Debug` for the routine first send and success), each formatted once into one buffer with
     /// the session prefix `log` adds; not formatted at all when the host drops `Info` lines (the app,
     /// unless network logging is on): with many small calls this was a tenth of the reactor thread,
     /// half of it the allocations of two `format!`s per line.

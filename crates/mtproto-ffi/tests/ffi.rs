@@ -153,6 +153,7 @@ struct LogSink {
     lines: Mutex<Vec<(i32, String)>>,
     asked: Mutex<Vec<i32>>,
     keeps_info: std::sync::atomic::AtomicBool,
+    keeps_debug: std::sync::atomic::AtomicBool,
 }
 
 unsafe extern "C" fn on_log(context: *mut c_void, level: i32, message: MTString) {
@@ -165,7 +166,9 @@ unsafe extern "C" fn on_log(context: *mut c_void, level: i32, message: MTString)
 unsafe extern "C" fn log_filter(context: *mut c_void, level: i32) -> u8 {
     let sink = unsafe { &*(context as *const (Sink, LogSink)) };
     sink.1.asked.lock().unwrap().push(level);
-    u8::from(level <= 1 || sink.1.keeps_info.load(std::sync::atomic::Ordering::Relaxed))
+    let keeps_info = sink.1.keeps_info.load(std::sync::atomic::Ordering::Relaxed);
+    let keeps_debug = sink.1.keeps_debug.load(std::sync::atomic::Ordering::Relaxed);
+    u8::from(level <= 1 || (keeps_info && (level != 3 || keeps_debug)))
 }
 
 unsafe extern "C" fn on_event_pair(context: *mut c_void, session: u64, event: *const MTEvent) {
@@ -173,9 +176,9 @@ unsafe extern "C" fn on_event_pair(context: *mut c_void, session: u64, event: *c
     unsafe { on_event(&pair.0 as *const Sink as *mut c_void, session, event) };
 }
 
-/// Runs five calls with `on_log` and, when `keeps_info` is `Some`, a log filter keeping (or not) info lines;
-/// returns the lines and the levels the filter was asked about.
-fn trace_with_filter(keeps_info: Option<bool>) -> (Vec<(i32, String)>, Vec<i32>) {
+/// Runs five calls with `on_log` and, when `keeps_info` is `Some`, a log filter keeping (or not) info lines (and,
+/// with `keeps_debug`, debug lines, level 3); returns the lines and the levels the filter was asked about.
+fn trace_with_filter(keeps_info: Option<bool>, keeps_debug: bool) -> (Vec<(i32, String)>, Vec<i32>) {
     let key = random_key(78);
     let server = TestServer::start(vec![key.clone()], ServerOptions::default());
     let pair: &'static (Sink, LogSink) = Box::leak(Box::default());
@@ -184,6 +187,7 @@ fn trace_with_filter(keeps_info: Option<bool>) -> (Vec<(i32, String)>, Vec<i32>)
     assert!(!engine.is_null());
     if let Some(keeps_info) = keeps_info {
         pair.1.keeps_info.store(keeps_info, std::sync::atomic::Ordering::Relaxed);
+        pair.1.keeps_debug.store(keeps_debug, std::sync::atomic::Ordering::Relaxed);
         unsafe { mt_engine_set_log_filter(engine, Some(log_filter)) };
         unsafe { mt_engine_set_log_filter(engine, None) };
     }
@@ -212,19 +216,23 @@ fn is_trace(line: &str) -> bool {
     line.contains("] msg #") || line.contains(" -> result (answer 0x")
 }
 
-/// `mt_engine_set_log_filter`: a host that drops info lines gets no query trace (the engine asks first);
-/// one that keeps them, or sets no filter, gets two info lines per call, as before.
+/// `mt_engine_set_log_filter`: a host that drops info lines gets no query trace (the engine asks first). The routine
+/// per-call lines (a first send, a success) are level 3 (debug): a host that keeps debug, or sets no filter, gets
+/// them at level 3; one that keeps info but not debug gets none of them (and the engine does not format them).
 #[test]
 fn log_filter_decides_whether_the_query_trace_is_formatted() {
-    let (lines, asked) = trace_with_filter(Some(false));
+    let (lines, asked) = trace_with_filter(Some(false), false);
     assert!(asked.contains(&2), "{asked:?}");
     assert!(!lines.iter().any(|(_, line)| is_trace(line)), "{lines:#?}");
     for keeps_info in [Some(true), None] {
-        let (lines, _) = trace_with_filter(keeps_info);
+        let (lines, _) = trace_with_filter(keeps_info, true);
         let trace: Vec<_> = lines.iter().filter(|(_, line)| is_trace(line)).collect();
         assert!(trace.len() >= 10, "two lines per call, {keeps_info:?}: {lines:#?}");
-        assert!(trace.iter().all(|(level, _)| *level == 2));
+        assert!(trace.iter().all(|(level, _)| *level == 3), "{trace:#?}");
     }
+    let (lines, asked) = trace_with_filter(Some(true), false);
+    assert!(asked.contains(&3), "the engine asked for debug: {asked:?}");
+    assert!(!lines.iter().any(|(_, line)| is_trace(line)), "{lines:#?}");
     unsafe { mt_engine_set_log_filter(std::ptr::null_mut(), Some(log_filter)) };
 }
 

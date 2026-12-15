@@ -501,6 +501,36 @@ fn stalled_timed_requests_reconnect_and_retransmit_without_reexecution() {
     engine.shutdown();
 }
 
+/// The request timeout runs from the first timed request, not from the last packet read: an established connection that
+/// sat idle for longer than the timeout and then gets a timed request answered at once is not dropped, and no racer
+/// connection is opened (the false `request_timeout` and re-sent getFile of an idle media connection).
+#[test]
+fn a_timed_request_on_an_idle_established_connection_does_not_time_out() {
+    let key = random_key(116);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let collector = Arc::new(Collector::default());
+    let engine = engine(&collector, 2);
+    let mut worker = setup(&server, &key, SessionRole::Worker { requires_auth_token: false });
+    worker.request_timeout = 0.4;
+    let session = engine.create_session(worker);
+    engine.send(session, request(1, 1));
+    assert!(collector.wait(WAIT, |events| completions(events, session) == 1));
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut timed = request(2, 2);
+    timed.flags.timeout_timer = true;
+    engine.send(session, timed);
+    assert!(collector.wait(WAIT, |events| completions(events, session) == 2));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !collector.drops().iter().any(|(reason, _)| *reason == DropReason::RequestTimeout),
+        "{:?}",
+        collector.drops()
+    );
+    assert_eq!(server.with_stats(|stats| stats.connections), 1);
+    assert_eq!(server.executions(2), 1);
+    engine.shutdown();
+}
+
 #[test]
 fn destroyed_sessions_report_closed_and_reject_requests() {
     let key = random_key(17);
