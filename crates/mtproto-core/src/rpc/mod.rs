@@ -355,6 +355,10 @@ pub struct RpcClient {
     dispatch_scratch: Vec<RequestId>,
     next_seq: u64,
     timeout_timer_in_session: usize,
+    /// When the oldest request now counted in `timeout_timer_in_session` went into the session (monotonic seconds; set
+    /// when the count goes from 0 to 1). The request timeout runs from here at the earliest: measured from the last
+    /// packet received alone, the first request after a long idle stretch was already "timed out" as it went out.
+    timeout_timer_armed_at: f64,
     events: VecDeque<RpcEvent>,
     auth_token_ready: bool,
     temporary_key_reported: Option<(u64, f64)>,
@@ -381,6 +385,7 @@ impl RpcClient {
             dispatch_scratch: Vec::new(),
             next_seq: 0,
             timeout_timer_in_session: 0,
+            timeout_timer_armed_at: 0.0,
             events: VecDeque::new(),
             auth_token_ready: true,
             temporary_key_reported: None,
@@ -419,6 +424,11 @@ impl RpcClient {
 
     pub fn has_timeout_timer_requests(&self) -> bool {
         self.timeout_timer_in_session > 0
+    }
+
+    /// When the requests with a timeout timer now in the session began to wait (monotonic seconds), `None` with none.
+    pub fn timeout_timer_armed_at(&self) -> Option<f64> {
+        (self.timeout_timer_in_session > 0).then_some(self.timeout_timer_armed_at)
     }
 
     pub fn needs_initialization(&self) -> bool {
@@ -759,6 +769,9 @@ impl RpcClient {
             state.rejected_key = None;
             state.sent_at_unix = now.unix;
             if state.request.flags.timeout_timer {
+                if self.timeout_timer_in_session == 0 {
+                    self.timeout_timer_armed_at = now.mono;
+                }
                 self.timeout_timer_in_session += 1;
             }
             self.parked.remove(&state.seq);

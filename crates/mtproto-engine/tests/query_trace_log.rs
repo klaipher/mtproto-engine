@@ -16,6 +16,7 @@ use mtproto_testserver::*;
 
 struct Collector {
     keeps_info: bool,
+    keeps_debug: bool,
     completed: Mutex<usize>,
     lines: Mutex<Vec<(LogLevel, String)>>,
     asked: Mutex<Vec<LogLevel>>,
@@ -24,8 +25,13 @@ struct Collector {
 
 impl Collector {
     fn new(keeps_info: bool) -> Arc<Self> {
+        Self::with_levels(keeps_info, keeps_info)
+    }
+
+    fn with_levels(keeps_info: bool, keeps_debug: bool) -> Arc<Self> {
         Arc::new(Self {
             keeps_info,
+            keeps_debug,
             completed: Mutex::new(0),
             lines: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
@@ -71,7 +77,7 @@ impl EngineCallbacks for Collector {
 
     fn log_enabled(&self, level: LogLevel) -> bool {
         self.asked.lock().unwrap().push(level);
-        level <= LogLevel::Warning || self.keeps_info
+        level <= LogLevel::Warning || (self.keeps_info && (level != LogLevel::Debug || self.keeps_debug))
     }
 }
 
@@ -143,5 +149,24 @@ fn a_host_that_drops_info_lines_gets_no_query_trace_and_still_its_other_lines() 
         collector.lines.lock().unwrap().iter().any(|(_, line)| line.contains("] connection closed: ")),
         "lines outside the query trace still reach on_log: {:#?}",
         collector.lines.lock().unwrap()
+    );
+}
+
+/// A host that keeps `Info` but not `Debug` gets no line for a first send or a successful answer (the routine per-call
+/// lines are `Debug`), and the engine does not format them; its other `Info` lines still arrive.
+#[test]
+fn the_routine_per_call_lines_are_debug_and_not_formatted_for_a_host_that_drops_debug() {
+    let collector = Collector::with_levels(true, false);
+    run(&collector, 5, true);
+    assert!(collector.asked.lock().unwrap().contains(&LogLevel::Debug), "the engine asked for Debug");
+    let routine: Vec<String> = collector
+        .trace_lines()
+        .into_iter()
+        .filter(|line| !line.contains(" again") && !line.contains("(was 0x"))
+        .collect();
+    assert!(routine.is_empty(), "{routine:#?}");
+    assert!(
+        collector.lines.lock().unwrap().iter().any(|(_, line)| line.contains("] connection closed: ")),
+        "other Info lines still arrive"
     );
 }

@@ -243,3 +243,20 @@ before it).
   `may_ping`/`ping_due_at`, so a change to either side reruns `what_is_due_soon_goes_out_early_on_a_turn_the_thread_is_awake_for`
   and `mtproto-bench run --suite nanogram-idle`. The Swift side keeps transfer sessions offline (klaipher/nanogram
   `Download.swift`), so on iOS only the main session is ever told it is online.
+
+### The request timeout runs from the first timed request
+- What: `RpcClient::timeout_timer_armed_at` (set when the first request with `timeout_timer` goes into the session); the
+  stalled-request check and its wake-up deadline use `max(last_progress_at, armed_at, transmit grace)`.
+- Why: with only `last_progress_at`, the first timed request after more than `request_timeout` of idle on a media
+  connection was timed out as it went out, which started a racer connection and could drop a healthy primary.
+- Where: `crates/mtproto-core/src/rpc/mod.rs`, `crates/mtproto-engine/src/session_runtime.rs`.
+- Upstream: yes (a bug fix; no format change).
+- Sync: `cargo test -p mtproto-core --lib rpc::` and `cargo test -p mtproto-engine --test engine stalled_timed`.
+
+### Routine per-call trace lines at Debug
+- What: in `log_query_trace`, a first send and a successful answer are logged at `Debug` and not formatted unless the
+  host keeps `Debug`; "connection race lost" is `Info`.
+- Why: four lines per call were 42% of an app log and shortened the log window to 19 h.
+- Where: `crates/mtproto-engine/src/session_runtime.rs`, `tests/query_trace_log.rs`.
+- Upstream: no (a logging policy; the host decides which levels it keeps).
+- Sync: keep the `routine` split when upstream changes the trace.

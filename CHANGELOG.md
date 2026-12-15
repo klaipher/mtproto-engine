@@ -7,6 +7,20 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- Upstream f2807beb merged (2026-12-15, branch `r1215/ios-net`): "a server heard while marked offline corrects the flag for
+  every session" (`network_reports.rs`, `worker.rs`, `session_runtime.rs`; test `tests/network_proven.rs`). Upstream main is
+  39ca2bc4 plus this one commit; no conflicts.
+- A-F2: the request timeout runs from when the first request with a timeout timer went into the session, not from the
+  last packet received alone. `RpcClient` keeps `timeout_timer_armed_at` (set when the count of timed requests in the
+  session goes 0 -> 1, `timeout_timer_armed_at()`); `session_runtime.rs` takes `max(last_progress_at, armed_at,
+  transmit grace)` for both the check and the wake-up deadline. Before, the first timed request after more than 5 s idle
+  on a media connection fired `request_timeout` at once and started a racer (218 times in a 19 h app log; 12 healthy
+  primaries dropped, `upload.getFile` sent again). Test: `rpc/coverage_tests.rs`
+  `the_request_timeout_runs_from_the_first_timed_request_not_from_the_last_packet_received`.
+- A-F10: the routine per-call trace lines (a first send under its own msg_id, a successful answer) are `Debug`, formatted
+  only when the host keeps `Debug`; resends, errors, launch gate, salt and time lines stay `Info`. "connection race lost"
+  is `Info` now (it was `Debug`). Test: `query_trace_log.rs`.
+
 - Telegram-Android 13.4.4's engine merged (2026-12-06; merge e21ef94 of upstream 0ba93d87, branch
   `android/init-flags`: 39ca2bc4 plus ac0c5e9 and 0ba93d8). No conflicts; the base is now 39ca2bc4 + Telegram-Android
   13.4.4 0ba93d87, and our changes against it are the same as they were against 39ca2bc4 (`git diff` of both, hunk

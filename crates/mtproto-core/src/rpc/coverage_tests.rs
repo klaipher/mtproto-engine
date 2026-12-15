@@ -173,3 +173,22 @@ fn megabytes_of_answers_to_forgotten_queries_reset_the_connection() {
     }
     assert_eq!(resets, 1, "over 8 MB of answers nobody asked for within seconds end the connection once");
 }
+
+#[test]
+fn the_request_timeout_runs_from_the_first_timed_request_not_from_the_last_packet_received() {
+    let mut h = Harness::new(SessionRole::Main, Some("h1"));
+    assert_eq!(h.client.timeout_timer_armed_at(), None);
+    // A long idle stretch: the last packet is far behind when the first timed request goes out.
+    h.advance(30.0);
+    let sent_at = h.now.mono;
+    let flags = RequestFlags { timeout_timer: true, ..Default::default() };
+    h.send(1, flags);
+    let _ = h.flush_calls();
+    let armed = h.client.timeout_timer_armed_at().expect("a timed request is in the session");
+    assert!(armed >= sent_at && armed < sent_at + 1.0, "armed when the request went out, not 30 s earlier");
+    // A second timed request keeps the oldest one's time.
+    h.advance(2.0);
+    h.send(2, flags);
+    let _ = h.flush_calls();
+    assert_eq!(h.client.timeout_timer_armed_at(), Some(armed));
+}

@@ -1666,7 +1666,7 @@ impl SessionRuntime {
         };
         if let Err(error) = racer.handle_writable(registry, now.mono) {
             self.fail_racer(registry, now, callbacks);
-            self.log(callbacks, LogLevel::Debug, &format!("connection race lost: {error}"));
+            self.log(callbacks, LogLevel::Info, &format!("connection race lost: {error}"));
             return;
         }
         if !racer.is_tcp_connected() {
@@ -2293,8 +2293,19 @@ impl SessionRuntime {
             self.trace_scratch.clear();
             return;
         }
+        // A first send that went out under its own msg_id and a successful answer are the routine per-call lines
+        // (four per call with the host's own, 42% of an app log): `Debug`, for a host that asks for it. A resend, an
+        // error and the rest stay `Info`, so a stalled or re-sent call is still in the log.
+        let verbose = callbacks.log_enabled(LogLevel::Debug);
         let mut line = String::with_capacity(128);
         for entry in self.trace_scratch.drain(..) {
+            let routine = matches!(
+                entry,
+                QueryTrace::Sent { again: false, previous_msg_id: 0, .. } | QueryTrace::Answered { error: None, .. }
+            );
+            if routine && !verbose {
+                continue;
+            }
             line.clear();
             let _ = write!(line, "[MTProtoEngine#{} dc{}] ", self.handle.0, self.setup.datacenter_id);
             let _ = match entry {
@@ -2330,7 +2341,7 @@ impl SessionRuntime {
                     write!(line, "time corrected ({code}) for {bad_msg_id:#x}")
                 }
             };
-            callbacks.on_log(LogLevel::Info, &line);
+            callbacks.on_log(if routine { LogLevel::Debug } else { LogLevel::Info }, &line);
         }
     }
 
@@ -2583,7 +2594,12 @@ impl SessionRuntime {
             && connection.is_established()
             && !self.timeout_fired
             && rpc.has_timeout_timer_requests()
-            && now.mono - connection.last_progress_at.max(self.transmit_grace_until(now)) > self.setup.request_timeout
+            && now.mono
+                - connection
+                    .last_progress_at
+                    .max(rpc.timeout_timer_armed_at().unwrap_or(0.0))
+                    .max(self.transmit_grace_until(now))
+                > self.setup.request_timeout
         {
             self.timeout_fired = true;
             silence = true;
@@ -2821,7 +2837,8 @@ impl SessionRuntime {
                     deadline = deadline.min(at);
                 }
                 if rpc.has_timeout_timer_requests() && !self.timeout_fired && self.suspect_since.is_none() {
-                    deadline = deadline.min(connection.last_progress_at.max(grace) + self.setup.request_timeout);
+                    let armed_at = rpc.timeout_timer_armed_at().unwrap_or(0.0);
+                    deadline = deadline.min(connection.last_progress_at.max(armed_at).max(grace) + self.setup.request_timeout);
                 }
             }
         } else if let Some(rpc) = &mut self.rpc
