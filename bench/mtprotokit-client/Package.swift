@@ -20,7 +20,7 @@ let productionCSettings: [CSetting] = useSwiftPMDefaultFlags ? [] : [
 
 let package = Package(
     name: "MTProtoKitBench",
-    platforms: [.macOS(.v10_15)],
+    platforms: [.macOS("26.0")],
     products: [
         .executable(name: "mtprotokit-bench", targets: ["MTProtoKitBench"]),
     ],

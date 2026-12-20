@@ -13,7 +13,7 @@ let libcrypto = ProcessInfo.processInfo.environment["MTPROTOKIT_BENCH_LIBCRYPTO"
 
 let package = Package(
     name: "TelegramCoreBench",
-    platforms: [.macOS(.v10_15)],
+    platforms: [.macOS("26.0")],
     products: [
         .executable(name: "telegramcore-bench", targets: ["TelegramCoreBench"]),
     ],

@@ -7,6 +7,9 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-20, platform floor 26 (Nanogram owner decision): every Package.swift here declares 26 (macOS, and iOS where listed), the
+  apps' own minimum, so SwiftPM test builds compile like the app.
+
 - Upstream f2807beb merged (2026-12-15, branch `r1215/ios-net`): "a server heard while marked offline corrects the flag for
   every session" (`network_reports.rs`, `worker.rs`, `session_runtime.rs`; test `tests/network_proven.rs`). Upstream main is
   39ca2bc4 plus this one commit; no conflicts.
