@@ -3,7 +3,7 @@
 Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 + Telegram-Android 13.4.4 0ba93d87
 (39ca2bc4: the commit Telegram-iOS 13.5 and Nanogram iOS pinned before the fork; 0ba93d87, upstream branch
 `android/init-flags`: the engine Telegram-Android 13.4.4 released, 39ca2bc4 plus ac0c5e9 and 0ba93d8, merged
-2026-12-06). Ours: branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS
+2026-12-06), then upstream 21baadc (merged 2026-12-26). Ours: branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS
 (`third-party/mtproto-engine`) and Nanogram for macOS (through the iOS core). History of changes:
 [CHANGELOG.md](CHANGELOG.md). Format: docs/fork-records.md in klaipher/nanogram. Last checked against
 `git diff 0ba93d87..nanogram --stat`: 2026-12-06 (after the merge of 0ba93d87; the same changes as against 39ca2bc4

@@ -7,6 +7,10 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- Upstream 21baadc merged (2026-12-26, r1226; two commits, no conflicts). 1554322: the engine no longer stops when a
+  send reports more bytes than it was given. 21baadc: a 401 SIM_BIND_REQUIRED (a session frozen until the SIM is
+  confirmed) is an ordinary error: no authorization event, no token transfer, no key reset.
+
 - 2026-12-20, platform floor 26 (Nanogram owner decision): every Package.swift here declares 26 (macOS, and iOS where listed), the
   apps' own minimum, so SwiftPM test builds compile like the app.
 
