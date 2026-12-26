@@ -7,6 +7,12 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-26, r1226: the user name and password of an HTTP proxy no longer stay in freed memory. `HttpCredentials::header_value`
+  encoded through base64's `encode_string`, whose 1 KB stack buffer nobody wipes; the next `HttpConn` moved over that
+  stack took the bytes along in its padding and freed them on the heap. It encodes straight into the wiped result
+  (`encode_slice`), and the CONNECT request is built as bytes. Upstream has the same leak. Found by
+  `sota2rev_http_zeroize`, which failed in every release build (30 of 30 runs, 0 of 30 after); debug builds hid it.
+
 - Upstream 21baadc merged (2026-12-26, r1226; two commits, no conflicts). 1554322: the engine no longer stops when a
   send reports more bytes than it was given. 21baadc: a 401 SIM_BIND_REQUIRED (a session frozen until the SIM is
   confirmed) is an ordinary error: no authorization event, no token transfer, no key reset.

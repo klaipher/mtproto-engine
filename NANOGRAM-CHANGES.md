@@ -260,3 +260,11 @@ before it).
 - Where: `crates/mtproto-engine/src/session_runtime.rs`, `tests/query_trace_log.rs`.
 - Upstream: no (a logging policy; the host decides which levels it keeps).
 - Sync: keep the `routine` split when upstream changes the trace.
+
+### HTTP proxy credentials are wiped everywhere (2026-12-26)
+- What: `HttpCredentials::header_value` returns bytes and encodes with `encode_slice` into a buffer the caller wipes;
+  `write_post_head` and `HttpConnectHandshake::new` build byte vectors.
+- Why: `encode_string` left the encoded credentials in an unwiped stack buffer, from where they reached freed heap memory.
+- Where: `crates/mtproto-core/src/transport/http.rs`.
+- Upstream: yes, the same code is there.
+- Sync: run `cargo test --release -p mtproto-engine --test sota2rev_http_zeroize`; the debug build does not show the leak.

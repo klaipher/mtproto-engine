@@ -28,15 +28,22 @@ impl Drop for HttpCredentials {
 }
 
 impl HttpCredentials {
-    /// `Basic <base64(user:password)>`, built in buffers sized up front and wiped by the caller.
-    fn header_value(&self) -> String {
+    /// `Basic <base64(user:password)>`, built in buffers sized up front and wiped by the caller. Encoded straight
+    /// into the result: `encode_string` goes through a 1 KB buffer on the stack that nobody wipes, and the next
+    /// connection moved over that part of the stack took the credentials along in its padding, to the heap.
+    fn header_value(&self) -> Vec<u8> {
         let mut raw = String::with_capacity(self.username.len() + 1 + self.password.len());
         raw.push_str(&self.username);
         raw.push(':');
         raw.push_str(&self.password);
-        let mut value = String::with_capacity(6 + base64::encoded_len(raw.len(), true).unwrap_or(0));
-        value.push_str("Basic ");
-        base64::engine::general_purpose::STANDARD.encode_string(raw.as_bytes(), &mut value);
+        const SCHEME: &[u8] = b"Basic ";
+        let mut value = vec![0u8; SCHEME.len() + base64::encoded_len(raw.len(), true).unwrap_or(0)];
+        value[..SCHEME.len()].copy_from_slice(SCHEME);
+        // The room is exactly what `encoded_len` asked for, so this cannot run out of it.
+        let written = base64::engine::general_purpose::STANDARD
+            .encode_slice(raw.as_bytes(), &mut value[SCHEME.len()..])
+            .unwrap_or(0);
+        value.truncate(SCHEME.len() + written);
         zeroize::Zeroize::zeroize(&mut raw);
         value
     }
@@ -76,7 +83,7 @@ pub fn write_post_head(route: &HttpRoute, body_len: usize, out: &mut Vec<u8>) {
                 let mut value = credentials.header_value();
                 out.reserve(value.len() + 128);
                 out.extend_from_slice(b"Proxy-Authorization: ");
-                out.extend_from_slice(value.as_bytes());
+                out.extend_from_slice(&value);
                 out.extend_from_slice(b"\r\n");
                 zeroize::Zeroize::zeroize(&mut value);
             }
@@ -512,20 +519,20 @@ pub enum HttpConnectError {
 impl HttpConnectHandshake {
     pub fn new(authority: &str, credentials: Option<&HttpCredentials>) -> (Self, Vec<u8>) {
         let mut value = credentials.map(HttpCredentials::header_value);
-        let mut request = String::with_capacity(96 + 2 * authority.len() + value.as_ref().map_or(0, String::len));
-        request.push_str("CONNECT ");
-        request.push_str(authority);
-        request.push_str(" HTTP/1.1\r\nHost: ");
-        request.push_str(authority);
-        request.push_str("\r\nProxy-Connection: keep-alive\r\n");
+        let mut request = Vec::with_capacity(96 + 2 * authority.len() + value.as_ref().map_or(0, Vec::len));
+        request.extend_from_slice(b"CONNECT ");
+        request.extend_from_slice(authority.as_bytes());
+        request.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        request.extend_from_slice(authority.as_bytes());
+        request.extend_from_slice(b"\r\nProxy-Connection: keep-alive\r\n");
         if let Some(value) = value.as_mut() {
-            request.push_str("Proxy-Authorization: ");
-            request.push_str(value);
-            request.push_str("\r\n");
+            request.extend_from_slice(b"Proxy-Authorization: ");
+            request.extend_from_slice(value);
+            request.extend_from_slice(b"\r\n");
             zeroize::Zeroize::zeroize(value);
         }
-        request.push_str("\r\n");
-        (Self { done: false }, request.into_bytes())
+        request.extend_from_slice(b"\r\n");
+        (Self { done: false }, request)
     }
 
     pub fn is_done(&self) -> bool {
