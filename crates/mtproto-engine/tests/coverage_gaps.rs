@@ -208,6 +208,25 @@ fn an_address_change_moves_a_running_session() {
 }
 
 #[test]
+fn a_path_change_keeps_a_connection_whose_address_stayed() {
+    let key = random_key(7103);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let collector = Arc::new(Collector::default());
+    let engine = Engine::new(EngineConfig::default(), collector.clone()).unwrap();
+    let session = engine.create_session(setup(server.address.port(), Some(key)));
+    engine.send(session, request(1, 41));
+    assert!(collector.wait(WAIT, finished(1)));
+    let connections = server.with_stats(|stats| stats.connections);
+    engine.path_changed(true);
+    engine.path_changed(false);
+    engine.send(session, request(2, 42));
+    assert!(collector.wait(WAIT, finished(2)));
+    assert_eq!(server.executions(42), 1);
+    assert_eq!(server.with_stats(|stats| stats.connections), connections, "nothing reconnected");
+    engine.shutdown();
+}
+
+#[test]
 fn worker_threads_are_clamped() {
     let collector = Arc::new(Collector::default());
     for (asked, expected) in [(0usize, 1usize), (3, 3), (40, 16)] {

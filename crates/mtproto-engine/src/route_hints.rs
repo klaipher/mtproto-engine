@@ -38,6 +38,8 @@ pub struct RouteHints {
     /// Moves whenever the host names another network: what a session found before then was about the
     /// old one.
     generation: AtomicU64,
+    /// The device's own path is cellular data: what a VPN's tunnel and the host's streams run over.
+    cellular_path: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +136,14 @@ impl State {
 }
 
 impl RouteHints {
+    pub fn set_cellular_path(&self, cellular: bool) {
+        self.cellular_path.store(cellular, Ordering::Release);
+    }
+
+    pub fn is_cellular_path(&self) -> bool {
+        self.cellular_path.load(Ordering::Acquire)
+    }
+
     /// The network the findings are about now; a finding made under another is dropped.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)

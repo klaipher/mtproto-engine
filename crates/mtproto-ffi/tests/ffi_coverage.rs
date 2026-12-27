@@ -240,6 +240,7 @@ fn every_entry_point_ignores_a_null_engine() {
         assert_eq!(mt_engine_next_request_id(null), 0);
         mt_engine_set_network_available(null, 1);
         mt_engine_set_network(null, nothing);
+        mt_engine_path_changed(null, 1);
         mt_engine_set_route_memory(null, nothing);
         mt_engine_set_stream_host(null, std::ptr::null());
         mt_stream_opened(null, 1);
@@ -406,7 +407,11 @@ fn rpc_events_cross_the_c_abi_with_their_fields() {
     let fresh = rig.send(session, TAG_NEW_SESSION, &[], 0);
     assert!(rig.completed(fresh, 10));
     let reset = rig.sink.find(5, |event| event.kind == UPDATES_RESET).expect("a new server session resets updates");
-    assert_eq!(reset.flags & UPDATES_RESET_PENDING, UPDATES_RESET_PENDING, "a session change names the pending requests");
+    assert_eq!(
+        reset.flags & UPDATES_RESET_PENDING,
+        UPDATES_RESET_PENDING,
+        "a session change names the pending requests"
+    );
     let pending: Vec<u64> =
         reset.payload.chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())).collect();
     assert_eq!(reset.payload.len(), pending.len() * 8);
@@ -505,6 +510,7 @@ fn routing_controls_move_the_session() {
 fn route_memory_and_streams_from_the_host_are_taken_safely() {
     let rig = Rig::new();
     unsafe {
+        mt_engine_path_changed(rig.engine, 0);
         mt_engine_set_network(rig.engine, bytes(b"home-wifi"));
         mt_engine_set_route_memory(rig.engine, bytes(&[0xff; 64]));
         let mut memory = vec![1u8, 1, 6];

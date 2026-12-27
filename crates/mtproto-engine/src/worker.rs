@@ -80,6 +80,7 @@ pub enum Command {
     Drain(SessionHandle, f64),
     SetNetworkAvailable { available: bool, report: u64 },
     ResetConnections,
+    PathChanged,
     Resolved { host: String, port: u16, addresses: Vec<std::net::SocketAddr> },
     Shutdown,
 }
@@ -547,6 +548,14 @@ impl Worker {
                 Command::ResetConnections => {
                     for session in self.sessions.values_mut() {
                         session.reset_connection(now, self.poll.registry());
+                    }
+                }
+                Command::PathChanged => {
+                    // Read here, not by the caller: this thread connects from no address that is newer.
+                    if let Some(addresses) = crate::interface::local_addresses() {
+                        for session in self.sessions.values_mut() {
+                            session.drop_stranded(&addresses, now, self.poll.registry());
+                        }
                     }
                 }
                 Command::Resolved { host, port, addresses } => {

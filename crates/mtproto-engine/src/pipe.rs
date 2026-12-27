@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use mio::net::TcpStream;
 use mio::{Interest, Registry, Token};
@@ -43,15 +43,29 @@ impl Pipe {
         }
     }
 
-    pub(crate) fn is_cellular(&self) -> bool {
+    /// Whether it runs over cellular data. None when only the device's own path says: a VPN's tunnel, or
+    /// a stream the host opened.
+    pub(crate) fn is_cellular(&self) -> Option<bool> {
+        let name = crate::interface::interface_name_for(self.local_address()?)?;
+        crate::interface::is_cellular_interface(&name)
+    }
+
+    /// The device's address the socket is bound to; None for a host stream.
+    fn local_address(&self) -> Option<IpAddr> {
         match self {
             Pipe::Socket(socket) => socket
                 .local_addr()
                 .ok()
-                .and_then(|address| crate::interface::interface_name_for(address.ip()))
-                .is_some_and(|name| crate::interface::is_cellular_interface(&name)),
-            Pipe::Host(_) => false,
+                .map(|address| address.ip().to_canonical())
+                .filter(|address| !address.is_unspecified()),
+            Pipe::Host(_) => None,
         }
+    }
+
+    /// The device no longer has the address the socket is bound to: nothing gets through it again, and
+    /// the kernel does not say so.
+    pub(crate) fn is_stranded(&self, device_addresses: &[IpAddr]) -> bool {
+        self.local_address().is_some_and(|address| !device_addresses.contains(&address))
     }
 
     /// Asks for writable events or stops them; a host stream reports writability whenever it took
@@ -127,6 +141,18 @@ fn accepted(written: usize, offered: usize) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A proxy written as `::ffff:a.b.c.d` gives a mapped local address; the interfaces list plain IPv4.
+    #[test]
+    fn an_ipv4_mapped_socket_is_not_stranded() {
+        let listener = std::net::TcpListener::bind("[::]:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let poll = mio::Poll::new().unwrap();
+        let address: SocketAddr = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
+        let pipe = Pipe::connect(poll.registry(), Token(1), address).unwrap();
+        assert!(!pipe.is_stranded(&crate::interface::local_addresses().unwrap()));
+        assert!(pipe.is_stranded(&["192.0.2.1".parse().unwrap()]));
+    }
 
     #[test]
     fn a_socket_cannot_take_more_than_it_was_offered() {

@@ -7,6 +7,27 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-27, r1227: three gaps against a platform networking stack, closed in the engine.
+  - `Engine::path_changed(cellular)` / `mt_engine_path_changed` (additive, ABI version stays 5): the host reports every
+    path change; each session whose connection is bound to an address the device no longer has reconnects at once
+    (`SessionRuntime::drop_stranded`), with nothing counted against the server. Before, after Wi-Fi to another Wi-Fi
+    network the socket gave neither an answer nor an error until its liveness check. `getifaddrs` failing changes nothing.
+    The worker reads the addresses itself (never older than its own connections). Not noticed: a new network that gives
+    the device the same address (the same private address, CLAT46's 192.0.0.x); the liveness check ends that one.
+  - An IPv4 literal that cannot be routed (`connect` fails at once) goes through the resolver thread from then on:
+    `getaddrinfo` with `AI_DEFAULT` gives the NAT64 address on Apple systems (the standard library parses a literal itself
+    and never asks). Cleared on a new network. Elsewhere the literal comes back.
+  - Usage: a VPN tunnel, a proxy on the device and a host stream do not say what carries them (`Pipe::is_cellular` is
+    None); they count as the path the host reported. They were counted as Wi-Fi.
+  - An answered name lookup ends the wait for it (`RESOLVE_WAIT`, 30 s) after failed connections too, for an HTTP
+    connection and for a probe (`lookup_wait`, `probe_lookup_wait`): only a session without failures went on at once.
+    The TCP recheck of a session on HTTP learns of a missing IPv4 route as well, and goes again through the resolver.
+  - Tests: `a_connection_whose_address_is_gone_is_replaced_at_once`,
+    `an_ipv4_address_without_a_route_goes_through_the_resolver`,
+    `traffic_that_does_not_name_its_interface_counts_as_the_devices_path`, `interface.rs`, `resolver.rs`, `ffi_coverage.rs`,
+    `session_http.rs` (stranded HTTP link, probe and racer; the two lookup waits), `pipe.rs` (IPv4-mapped address),
+    `coverage_gaps::a_path_change_keeps_a_connection_whose_address_stayed`.
+
 - 2026-12-26, r1226: the user name and password of an HTTP proxy no longer stay in freed memory. `HttpCredentials::header_value`
   encoded through base64's `encode_string`, whose 1 KB stack buffer nobody wipes; the next `HttpConn` moved over that
   stack took the bytes along in its padding and freed them on the heap. It encodes straight into the wiped result

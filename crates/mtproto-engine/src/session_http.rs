@@ -74,6 +74,8 @@ pub(super) struct HttpState {
     /// The session saw the link open and has not seen it close.
     opened: bool,
     next_open_at: f64,
+    /// `next_open_at` as a pending lookup set it: once that is answered, the connection goes at once.
+    lookup_wait: Option<f64>,
     open_failures: u32,
     /// Connections to an address of a name: which name, and which of its addresses.
     named: Vec<(Token, NamedAddress)>,
@@ -127,7 +129,9 @@ impl HttpState {
 
     /// A lookup the next connection waits for came back: it goes at once, not after the wait for it.
     pub(super) fn note_lookup_done(&mut self, now: f64) {
-        if self.open_failures == 0 {
+        if self.lookup_wait.take() == Some(self.next_open_at) {
+            self.next_open_at = now.max(self.hold_until);
+        } else if self.open_failures == 0 {
             self.next_open_at = self.next_open_at.min(now);
         }
     }
@@ -175,12 +179,17 @@ impl HttpState {
         self.more_readable.first().copied()
     }
 
-    pub(super) fn take_usage(&mut self) -> (u64, u64, bool) {
+    pub(super) fn is_stranded(&self, device_addresses: &[std::net::IpAddr]) -> bool {
+        self.conns.iter().any(|conn| conn.is_stranded(device_addresses))
+    }
+
+    /// `cellular_path`: whether the device's own path is, for a connection that does not say.
+    pub(super) fn take_usage(&mut self, cellular_path: bool) -> (u64, u64, bool) {
         let (mut incoming, mut outgoing, mut cellular) = (0, 0, false);
         for conn in &mut self.conns {
             incoming += conn.bytes_in;
             outgoing += conn.bytes_out;
-            cellular |= conn.cellular;
+            cellular |= conn.cellular.unwrap_or(cellular_path);
             conn.bytes_in = 0;
             conn.bytes_out = 0;
         }
@@ -188,9 +197,9 @@ impl HttpState {
     }
 
     /// What `take_usage` would take now: the bytes, and whether any connection is on cellular.
-    pub(super) fn pending_usage(&self) -> (u64, bool) {
+    pub(super) fn pending_usage(&self, cellular_path: bool) -> (u64, bool) {
         self.conns.iter().fold((0, false), |(bytes, cellular), conn| {
-            (bytes + conn.bytes_in + conn.bytes_out, cellular || conn.cellular)
+            (bytes + conn.bytes_in + conn.bytes_out, cellular || conn.cellular.unwrap_or(cellular_path))
         })
     }
 
@@ -446,7 +455,7 @@ impl SessionRuntime {
             self.unavailable_probe_at = now.mono + super::UNAVAILABLE_PROBE_INTERVAL;
         }
         let mut named = None;
-        let socket_address = match parse_literal(&connect_host, connect_port) {
+        let socket_address = match self.usable_literal(&connect_host, connect_port) {
             Some(address) => address,
             None => match self.resolve_cached(&connect_host, connect_port, resolver, now) {
                 Resolution::Resolved(addresses) if !addresses.is_empty() => {
@@ -462,6 +471,7 @@ impl SessionRuntime {
                 Resolution::Pending => {
                     if let Some(http) = &mut self.http {
                         http.next_open_at = now.mono + super::RESOLVE_WAIT;
+                        http.lookup_wait = Some(http.next_open_at);
                     }
                     return None;
                 }
@@ -479,7 +489,8 @@ impl SessionRuntime {
                 http.conns.push(conn);
                 Some(http.conns.len() - 1)
             }
-            Err(_) => {
+            Err(error) => {
+                self.note_connect_error(socket_address, &error);
                 if let Some((key, address)) = named {
                     self.note_named_address_failed(key, address);
                 }
@@ -1864,6 +1875,13 @@ impl Probe {
         }
     }
 
+    pub(super) fn is_stranded(&self, device_addresses: &[std::net::IpAddr]) -> bool {
+        match &self.link {
+            ProbeLink::Http(conn) => conn.is_stranded(device_addresses),
+            ProbeLink::Stream(connection) => connection.is_stranded(device_addresses),
+        }
+    }
+
     fn usage(&self) -> (u64, u64) {
         match &self.link {
             ProbeLink::Http(conn) => (conn.bytes_in, conn.bytes_out),
@@ -1906,6 +1924,8 @@ pub(super) struct AutoState {
     websocket_adopted_at: f64,
     probe_failures: u32,
     probe_retry_at: f64,
+    /// `probe_retry_at` as a pending lookup set it (as `HttpState::lookup_wait`).
+    probe_lookup_wait: Option<f64>,
     probe_cursor: usize,
     /// The session moved to HTTP on its own and goes back to TCP once a TCP route answers.
     pub(super) on_http: bool,
@@ -1935,7 +1955,7 @@ impl AutoState {
 
     /// A lookup the HTTP probe waits for came back: the probe may go at once.
     pub(super) fn note_lookup_done(&mut self, now: f64) {
-        if self.probe_failures == 0 {
+        if self.probe_lookup_wait.take() == Some(self.probe_retry_at) || self.probe_failures == 0 {
             self.probe_retry_at = self.probe_retry_at.min(now);
         }
     }
@@ -2010,7 +2030,7 @@ impl SessionRuntime {
             None => (host.clone(), port, None),
         };
         let mut named = None;
-        let socket_address = match parse_literal(&connect_host, connect_port) {
+        let socket_address = match self.usable_literal(&connect_host, connect_port) {
             Some(address) => address,
             None => match self.resolve_cached(&connect_host, connect_port, resolver, now) {
                 Resolution::Resolved(addresses) if !addresses.is_empty() => {
@@ -2026,7 +2046,8 @@ impl SessionRuntime {
         let route = self.http_route(&host, port);
         match HttpConn::connect(registry, token, socket_address, route, socks, choice, now.mono) {
             Ok(conn) => Ok(Some((conn, named))),
-            Err(_) => {
+            Err(error) => {
+                self.note_connect_error(socket_address, &error);
                 if let Some((key, address)) = named {
                     self.note_named_address_failed(key, address);
                 }
@@ -2127,6 +2148,7 @@ impl SessionRuntime {
             self.auto.round_open = false;
             if pending {
                 self.auto.probe_retry_at = now.mono + super::RESOLVE_WAIT;
+                self.auto.probe_lookup_wait = Some(self.auto.probe_retry_at);
             } else {
                 self.note_probes_failed(now);
             }
@@ -2506,6 +2528,8 @@ impl SessionRuntime {
                 self.auto.tcp_recheck_at =
                     now.mono + recheck_interval(self.setup.tcp_recheck_after, self.auto.tcp_recheck_failures);
             }
+            // Without a route for IPv4 the next attempt goes through the resolver, so it goes at once.
+            Err(error) if self.note_connect_error(socket_address, &error) => self.auto.tcp_recheck_at = now.mono,
             Err(_) => self.note_tcp_recheck_failed(now),
         }
     }
@@ -2567,7 +2591,152 @@ impl SessionRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::staggered_wait;
+    use super::*;
+    use crate::types::TransportPreference;
+
+    struct Pending;
+
+    impl Resolve for Pending {
+        fn resolve(&mut self, _session: crate::types::SessionHandle, _host: &str, _port: u16) -> Resolution {
+            Resolution::Pending
+        }
+    }
+
+    struct Silent;
+
+    impl EngineCallbacks for Silent {
+        fn on_event(&self, _session: crate::types::SessionHandle, _event: crate::types::EngineEvent) {}
+    }
+
+    fn callbacks() -> Arc<dyn EngineCallbacks> {
+        Arc::new(Silent)
+    }
+
+    const START: Now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+
+    fn later(seconds: f64) -> Now {
+        Now { mono: START.mono + seconds, unix: START.unix + seconds }
+    }
+
+    fn session(host: &str, port: u16, transport: TransportPreference) -> SessionRuntime {
+        let mut setup = crate::types::SessionSetup::new(
+            2,
+            mtproto_core::rpc::SessionRole::Main,
+            vec![crate::types::DcAddress { host: host.into(), port, secret: None }],
+        );
+        setup.transport = transport;
+        setup.http_port = None;
+        setup.auth_key = Some(crate::AuthKeyMaterial {
+            key: mtproto_core::auth_key::AuthKey::new([7u8; 256]),
+            salts: vec![mtproto_core::session::ServerSalt {
+                salt: 1,
+                valid_since: START.unix - 60.0,
+                valid_until: START.unix + 3600.0,
+            }],
+            init_hash: None,
+        });
+        SessionRuntime::new(crate::types::SessionHandle(1), setup, Token(16), START, &mut OsRandom::new())
+    }
+
+    fn addresses(list: &[&str]) -> Vec<std::net::IpAddr> {
+        list.iter().map(|address| address.parse().unwrap()).collect()
+    }
+
+    /// After failed connections too, an answered lookup ends the wait for it, but not a wait for anything else.
+    #[test]
+    fn an_answered_lookup_ends_the_wait_for_it_after_failures() {
+        let poll = mio::Poll::new().unwrap();
+        let mut runtime = session("dc.example", 443, TransportPreference::Http);
+        runtime.enter_http(poll.registry(), START);
+        runtime.http.as_mut().unwrap().open_failures = 2;
+        assert!(runtime.open_http_conn(poll.registry(), START, &mut Pending, &callbacks()).is_none());
+        assert_eq!(runtime.http.as_ref().unwrap().next_open_at, START.mono + super::super::RESOLVE_WAIT);
+
+        let answer = vec!["127.0.0.1:443".parse().unwrap()];
+        runtime.on_resolved("dc.example", 443, answer.clone(), later(0.5));
+        assert_eq!(runtime.http.as_ref().unwrap().next_open_at, later(0.5).mono);
+
+        runtime.http.as_mut().unwrap().next_open_at = later(9.0).mono;
+        runtime.on_resolved("dc.example", 443, answer, later(1.0));
+        assert_eq!(runtime.http.as_ref().unwrap().next_open_at, later(9.0).mono, "a backoff stays");
+    }
+
+    #[test]
+    fn an_answered_lookup_ends_a_probes_wait_for_it_after_failures() {
+        let mut auto = AutoState { probe_failures: 3, probe_retry_at: 1030.0, ..AutoState::default() };
+        auto.note_lookup_done(1001.0);
+        assert_eq!(auto.probe_retry_at, 1030.0, "a backoff stays");
+        auto.probe_lookup_wait = Some(1030.0);
+        auto.note_lookup_done(1001.0);
+        assert_eq!(auto.probe_retry_at, 1001.0);
+    }
+
+    #[test]
+    fn http_connections_whose_address_is_gone_are_replaced_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut runtime = session("127.0.0.1", port, TransportPreference::Http);
+        runtime.enter_http(poll.registry(), START);
+        assert!(runtime.open_http_conn(poll.registry(), START, &mut Pending, &callbacks()).is_some());
+
+        runtime.drop_stranded(&addresses(&["192.0.2.7", "127.0.0.1"]), START, poll.registry());
+        assert_eq!(runtime.http.as_ref().unwrap().conns.len(), 1, "its address is still there");
+
+        runtime.drop_stranded(&addresses(&["192.0.2.7"]), later(1.0), poll.registry());
+        assert!(runtime.http.as_ref().is_none_or(|http| http.conns.is_empty() && http.next_open_at <= later(1.0).mono));
+        assert_eq!(runtime.next_attempt_at, later(1.0).mono, "the next connection does not wait");
+    }
+
+    #[test]
+    fn a_probe_whose_address_is_gone_is_dropped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut runtime = session("127.0.0.1", port, TransportPreference::Auto);
+        let mut rng = OsRandom::new();
+        assert!(!runtime.start_http_probe(ProbeKind::Plain, 0, poll.registry(), START, &mut Pending, &mut rng));
+        assert_eq!(runtime.auto.probes.len(), 1);
+
+        runtime.drop_stranded(&addresses(&["127.0.0.1"]), START, poll.registry());
+        assert_eq!(runtime.auto.probes.len(), 1, "its address is still there");
+        runtime.drop_stranded(&addresses(&["192.0.2.7"]), START, poll.registry());
+        assert!(runtime.auto.probes.is_empty());
+    }
+
+    #[test]
+    fn a_racer_whose_address_is_gone_is_dropped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut runtime = session("127.0.0.1", port, TransportPreference::Auto);
+        runtime.auto.on_http = true;
+        let request = mtproto_core::rpc::RpcRequest {
+            id: mtproto_core::rpc::RequestId(1),
+            body: vec![1, 2, 3, 4],
+            flags: mtproto_core::rpc::RequestFlags::default(),
+            invoke_after: None,
+        };
+        runtime.send(request, START);
+        runtime.maybe_recheck_tcp(poll.registry(), START, &mut Pending, &mut OsRandom::new());
+        assert!(runtime.racer.is_some());
+
+        runtime.drop_stranded(&addresses(&["127.0.0.1"]), START, poll.registry());
+        assert!(runtime.racer.is_some(), "its address is still there");
+        runtime.drop_stranded(&addresses(&["192.0.2.7"]), later(1.0), poll.registry());
+        assert!(runtime.racer.is_none());
+        assert_eq!(runtime.racer_retry_at, later(1.0).mono);
+    }
+
+    /// Only the error that shows it asks for an attempt at once: a second one must not loop.
+    #[test]
+    fn a_missing_ipv4_route_is_news_once() {
+        let mut runtime = session("192.0.2.1", 443, TransportPreference::Auto);
+        let address = "192.0.2.1:443".parse().unwrap();
+        let error = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
+        assert!(runtime.note_connect_error(address, &error));
+        assert!(!runtime.note_connect_error(address, &error));
+    }
 
     #[test]
     fn long_polls_are_spread_over_the_period() {

@@ -313,6 +313,14 @@ impl Engine {
         self.broadcast(|| Command::ResetConnections);
     }
 
+    /// The device's path to the network changed. Connections bound to an address the device no longer has
+    /// (another Wi-Fi network, a VPN that ended) reconnect now: they get neither an answer nor an error.
+    /// `cellular`: the path is cellular data, which is how the traffic of VPN tunnels and host streams counts.
+    pub fn path_changed(&self, cellular: bool) {
+        self.inner.hints.set_cellular_path(cellular);
+        self.broadcast(|| Command::PathChanged);
+    }
+
     /// The network the device is on now, as an opaque key the host derives (a salted hash of what
     /// identifies the network); empty when unknown. What sessions learn about TCP and HTTP is kept per
     /// key, so a network known to block TCP gets HTTP early from the first connection.

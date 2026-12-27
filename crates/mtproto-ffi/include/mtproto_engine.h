@@ -289,6 +289,11 @@ MTRequestId mt_engine_next_request_id(MTEngine *engine);
 void mt_engine_set_log_filter(MTEngine *engine, MTLogFilterCallback filter);
 void mt_engine_set_network_available(MTEngine *engine, uint8_t available);
 void mt_engine_reset_connections(MTEngine *engine);
+/* The device's path to the network changed, in any way: connections bound to an address the device no
+   longer has reconnect now. cellular: the path is cellular data; traffic of a VPN's tunnel and of host
+   streams counts as the path does. Not required: without it such connections wait for their liveness
+   check, and that traffic counts as Wi-Fi. */
+void mt_engine_path_changed(MTEngine *engine, uint8_t cellular);
 /* The network the device is on now: an opaque key (a salted hash of what identifies it), empty when
    unknown. A network known to block TCP gets HTTP early from the first connection. */
 void mt_engine_set_network(MTEngine *engine, MTBytes key);

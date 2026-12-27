@@ -781,6 +781,16 @@ pub unsafe extern "C" fn mt_engine_set_network_available(pointer: *mut MTEngine,
     }
 }
 
+/// The device's path to the network changed, in any way: connections bound to an address the device no
+/// longer has reconnect now. `cellular`: the path is cellular data; traffic of a VPN's tunnel and of host
+/// streams counts as the path does.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mt_engine_path_changed(pointer: *mut MTEngine, cellular: u8) {
+    if let Some(engine) = unsafe { engine(pointer) } {
+        engine.path_changed(cellular != 0);
+    }
+}
+
 /// The network the device is on now: an opaque key (a salted hash of what identifies the network),
 /// empty when unknown. What sessions learn about TCP and HTTP is remembered per key.
 #[unsafe(no_mangle)]

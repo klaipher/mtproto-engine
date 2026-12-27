@@ -11,7 +11,8 @@ use mtproto_core::rpc::{
     ApiEnvironment, PendingRequest, RequestId, RpcClient, RpcEvent, RpcRequest, SessionRole, Verification,
 };
 use mtproto_core::session::{
-    LeadGateOpen, LeadGateState, Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig, SessionError,
+    LeadGateOpen, LeadGateState, Now, QueryTrace, SEND_QUEUE_STUCK_AFTER, ServerSalt, Session, SessionConfig,
+    SessionError,
 };
 use mtproto_core::tl::mtproto::ReqPqMulti;
 use mtproto_core::tl::{TlWrite, Writer, ids};
@@ -21,7 +22,7 @@ use mtproto_core::transport::{
 };
 
 use crate::connection::{ChunkStatus, Connection, ConnectionError};
-use crate::resolver::parse_literal;
+use crate::resolver::{is_ipv4_unroutable, parse_literal};
 use crate::types::{
     AuthKeyMaterial, ConnectionState, DcAddress, DropReason, EngineCallbacks, EngineConfig, EngineEvent, LogLevel,
     ProxyConfig, SessionHandle, SessionSetup,
@@ -228,6 +229,9 @@ pub struct SessionRuntime {
     dns_failed: HashMap<(String, u16), Vec<SocketAddr>>,
     /// The lookup a TCP connection attempt waits for.
     awaiting_resolution: Option<(String, u16)>,
+    /// The device has no route for IPv4: an IPv4 address goes through the resolver, which on a network
+    /// with NAT64 gives the IPv6 address that reaches it.
+    ipv4_unroutable: bool,
     unavailable_probe_at: f64,
     closed: bool,
     auth_token_ready: bool,
@@ -308,6 +312,7 @@ impl SessionRuntime {
             dns: HashMap::new(),
             dns_failed: HashMap::new(),
             awaiting_resolution: None,
+            ipv4_unroutable: false,
             unavailable_probe_at: 0.0,
             closed: false,
             auth_token_ready: true,
@@ -981,6 +986,24 @@ impl SessionRuntime {
         }
     }
 
+    /// The device's addresses changed: a connection bound to one that is gone gets no answer and no error,
+    /// so the session reconnects now instead of waiting for its liveness check.
+    pub fn drop_stranded(&mut self, device_addresses: &[std::net::IpAddr], now: Now, registry: &Registry) {
+        if self.connection.as_ref().is_some_and(|connection| connection.is_stranded(device_addresses))
+            || self.http.as_ref().is_some_and(|http| http.is_stranded(device_addresses))
+        {
+            self.reset_connection(now, registry);
+            return;
+        }
+        if self.racer.as_ref().is_some_and(|racer| racer.is_stranded(device_addresses)) {
+            self.drop_racer(registry);
+            self.racer_retry_at = now.mono;
+        }
+        if self.auto.probes.iter().any(|probe| probe.is_stranded(device_addresses)) {
+            self.cancel_http_probe(registry);
+        }
+    }
+
     pub fn reset_connection(&mut self, now: Now, registry: &Registry) {
         self.reset_auto(registry, now, true);
         self.close_connection(registry, now, false);
@@ -1055,6 +1078,7 @@ impl SessionRuntime {
         self.dns.clear();
         self.dns_failed.clear();
         self.awaiting_resolution = None;
+        self.ipv4_unroutable = false;
         if let Some(http) = &mut self.http {
             http.forget_backoff();
         }
@@ -1250,7 +1274,7 @@ impl SessionRuntime {
             Some((host, port)) => (host.to_string(), port),
             None => (address.host.clone(), address.port),
         };
-        let socket_address = match parse_literal(&host, port) {
+        let socket_address = match self.usable_literal(&host, port) {
             Some(address) => address,
             None => {
                 let key = format!("{host}:{port}");
@@ -1287,6 +1311,19 @@ impl SessionRuntime {
             }
         };
         Pick::Ready(index, socket_address, address)
+    }
+
+    /// The address `host` spells out, unless it has to go through the resolver (`ipv4_unroutable`).
+    pub(super) fn usable_literal(&self, host: &str, port: u16) -> Option<SocketAddr> {
+        parse_literal(host, port)
+            .filter(|address| !self.ipv4_unroutable || !address.is_ipv4() || address.ip().is_loopback())
+    }
+
+    /// A socket to `address` could not even start connecting. True when that showed that IPv4 has no route.
+    pub(super) fn note_connect_error(&mut self, address: SocketAddr, error: &std::io::Error) -> bool {
+        let news = !self.ipv4_unroutable && is_ipv4_unroutable(address, error);
+        self.ipv4_unroutable |= news;
+        news
     }
 
     fn targets_host(&self, host: &str, port: u16) -> bool {
@@ -1394,7 +1431,8 @@ impl SessionRuntime {
                 self.connection = Some(connection);
                 let _ = config;
             }
-            Err(_) => {
+            Err(error) => {
+                self.note_connect_error(socket_address, &error);
                 self.failures += 1;
                 self.address_cursor = index + 1;
                 self.note_address(index, false, now);
@@ -1509,7 +1547,8 @@ impl SessionRuntime {
                 self.racer_check =
                     (silent || suspect).then(|| RacerCheck { nonce: rng.array(), sent: false, promote_at: None });
             }
-            Err(_) => {
+            Err(error) => {
+                self.note_connect_error(socket_address, &error);
                 // As the primary's failed connect: the next racer goes to another address.
                 self.note_address(index, false, now);
                 self.back_off_racing(now);
@@ -2522,7 +2561,9 @@ impl SessionRuntime {
             }
         }
         self.start_racer(registry, now, resolver, rng);
-        if self.racer_stalls() && self.racer.as_ref().is_some_and(|racer| now.mono - racer.started_at >= RACE_STALL_AFTER) {
+        if self.racer_stalls()
+            && self.racer.as_ref().is_some_and(|racer| now.mono - racer.started_at >= RACE_STALL_AFTER)
+        {
             self.rotate_stalled_racer(registry, now, resolver, rng);
         }
         let racer_limit = if self.racer_check.is_some() { RACE_VERIFY_TIMEOUT } else { config.connect_timeout };
@@ -2746,7 +2787,7 @@ impl SessionRuntime {
         self.last_usage_report = now.mono;
         let (mut incoming, mut outgoing) = (self.reported_in, self.reported_out);
         if let Some(connection) = &mut self.connection {
-            self.cellular = connection.cellular;
+            self.cellular = connection.cellular.unwrap_or(self.hints.is_cellular_path());
             incoming += connection.bytes_in;
             outgoing += connection.bytes_out;
             connection.bytes_in = 0;
@@ -2755,7 +2796,7 @@ impl SessionRuntime {
         if let Some(http) = &mut self.http
             && http.has_conns()
         {
-            let (http_in, http_out, cellular) = http.take_usage();
+            let (http_in, http_out, cellular) = http.take_usage(self.hints.is_cellular_path());
             incoming += http_in;
             outgoing += http_out;
             self.cellular = cellular;
@@ -2776,13 +2817,13 @@ impl SessionRuntime {
         let mut bytes = self.reported_in + self.reported_out;
         let mut cellular = self.cellular;
         if let Some(connection) = &self.connection {
-            cellular = connection.cellular;
+            cellular = connection.cellular.unwrap_or(self.hints.is_cellular_path());
             bytes += connection.bytes_in + connection.bytes_out;
         }
         if let Some(http) = &self.http
             && http.has_conns()
         {
-            let (pending, on_cellular) = http.pending_usage();
+            let (pending, on_cellular) = http.pending_usage(self.hints.is_cellular_path());
             bytes += pending;
             cellular = on_cellular;
         }
@@ -2838,7 +2879,8 @@ impl SessionRuntime {
                 }
                 if rpc.has_timeout_timer_requests() && !self.timeout_fired && self.suspect_since.is_none() {
                     let armed_at = rpc.timeout_timer_armed_at().unwrap_or(0.0);
-                    deadline = deadline.min(connection.last_progress_at.max(armed_at).max(grace) + self.setup.request_timeout);
+                    deadline =
+                        deadline.min(connection.last_progress_at.max(armed_at).max(grace) + self.setup.request_timeout);
                 }
             }
         } else if let Some(rpc) = &mut self.rpc
@@ -3043,6 +3085,89 @@ mod tests {
     impl EngineCallbacks for Events {
         fn on_event(&self, _session: SessionHandle, event: EngineEvent) {
             self.0.lock().unwrap().push(event);
+        }
+    }
+
+    fn literal_session(address: SocketAddr, now: Now) -> SessionRuntime {
+        let setup = SessionSetup::new(
+            2,
+            SessionRole::Main,
+            vec![DcAddress { host: address.ip().to_string(), port: address.port(), secret: None }],
+        );
+        SessionRuntime::new(SessionHandle(1), setup, Token(16), now, &mut OsRandom::new())
+    }
+
+    /// Moving to another Wi-Fi network takes the address away without an error on the socket.
+    #[test]
+    fn a_connection_whose_address_is_gone_is_replaced_at_once() {
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut runtime = literal_session(listener.local_addr().unwrap(), now);
+        let mut resolver = ScriptedResolver { answers: VecDeque::new(), calls: 0 };
+        runtime.start_connection(poll.registry(), now, &mut resolver, &EngineConfig::default(), &mut OsRandom::new());
+        assert!(runtime.connection.is_some());
+        runtime.next_attempt_at = now.mono + 60.0;
+
+        let other: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        runtime.drop_stranded(&[other, "127.0.0.1".parse().unwrap()], now, poll.registry());
+        assert!(runtime.connection.is_some(), "its address is still there");
+        assert_eq!(runtime.next_attempt_at, now.mono + 60.0);
+
+        runtime.drop_stranded(&[other], now, poll.registry());
+        assert!(runtime.connection.is_none());
+        assert_eq!(runtime.next_attempt_at, now.mono, "the next connection does not wait");
+        assert_eq!(runtime.failures, 0, "the server did nothing wrong");
+    }
+
+    #[test]
+    fn an_ipv4_address_without_a_route_goes_through_the_resolver() {
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let literal: SocketAddr = "149.154.167.51:443".parse().unwrap();
+        let synthesized: SocketAddr = "[64:ff9b::959a:a733]:443".parse().unwrap();
+        let mut runtime = literal_session(literal, now);
+        let mut resolver = ScriptedResolver { answers: VecDeque::from([vec![synthesized]]), calls: 0 };
+        assert_eq!(ready_address(runtime.pick_address_at(0, &mut resolver, now)), literal);
+        assert_eq!(resolver.calls, 0);
+
+        runtime.note_connect_error(literal, &std::io::Error::from(std::io::ErrorKind::NetworkUnreachable));
+        assert_eq!(ready_address(runtime.pick_address_at(0, &mut resolver, now)), synthesized);
+        assert_eq!(resolver.calls, 1);
+
+        runtime.forget_routes();
+        assert_eq!(ready_address(runtime.pick_address_at(0, &mut resolver, now)), literal, "another network");
+        assert_eq!(resolver.calls, 1);
+    }
+
+    /// A VPN's tunnel and the host's streams do not say what carries them: the device's path does.
+    #[test]
+    fn traffic_that_does_not_name_its_interface_counts_as_the_devices_path() {
+        let now = Now { mono: 1000.0, unix: 1_727_000_000.0 };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut runtime = literal_session(listener.local_addr().unwrap(), now);
+        let mut resolver = ScriptedResolver { answers: VecDeque::new(), calls: 0 };
+        let config = EngineConfig::default();
+        runtime.start_connection(poll.registry(), now, &mut resolver, &config, &mut OsRandom::new());
+        let events = Arc::new(Events::default());
+        let callbacks: Arc<dyn EngineCallbacks> = events.clone();
+        for (turn, interface, path, expected) in [
+            (1.0, None, true, true),
+            (2.0, None, false, false),
+            (3.0, Some(false), true, false),
+            (4.0, Some(true), false, true),
+        ] {
+            let connection = runtime.connection.as_mut().unwrap();
+            connection.cellular = interface;
+            connection.bytes_in = 100;
+            runtime.hints.set_cellular_path(path);
+            let at = Now { mono: now.mono + turn * 10.0, unix: now.unix + turn * 10.0 };
+            runtime.report_usage(at, &config, &callbacks);
+            assert_eq!(
+                events.0.lock().unwrap().pop(),
+                Some(EngineEvent::NetworkUsage { incoming: 100, outgoing: 0, cellular: expected }),
+                "{interface:?} on a path that is cellular: {path}"
+            );
         }
     }
 

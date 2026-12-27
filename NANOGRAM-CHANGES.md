@@ -9,6 +9,15 @@ Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 + 
 `git diff 0ba93d87..nanogram --stat`: 2026-12-06 (after the merge of 0ba93d87; the same changes as against 39ca2bc4
 before it).
 
+### Path changes, NAT64 and what counts as cellular (2026-12-27)
+- What: `mt_engine_path_changed`, `drop_stranded`, `ipv4_unroutable` with `resolver::synthesize`, `cellular: Option<bool>`
+  (see CHANGELOG.md).
+- Why: what Network.framework gives for free, without its cost (measured: three times the CPU for a small request).
+- Where: `crates/mtproto-engine/src/{interface,pipe,resolver,route_hints,session_runtime,session_http,worker,lib}.rs`,
+  `crates/mtproto-ffi`.
+- Upstream: could go upstream as is. Sync: new code that connects to a literal calls `usable_literal` and
+  `note_connect_error`; new pipes answer `is_stranded` and `is_cellular`.
+
 ### Benchmark instrumentation and the Nanogram baseline
 - What: `mtproto-bench` measures what the app pays: each client process reports the kernel's own counters
   (`proc_pid_rusage` v6: instructions, cycles, P-core share, wake-ups, energy estimate) and, through the new

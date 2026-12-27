@@ -107,12 +107,17 @@ pub struct HttpConn {
     /// What it carries went again elsewhere after its answer ran late; it is kept until then for the
     /// late answer, rather than paying for a new connection on a slow link.
     pub hedged_at: Option<f64>,
-    pub cellular: bool,
+    /// None: as the device's own path is (`Pipe::is_cellular`).
+    pub cellular: Option<bool>,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }
 
 impl HttpConn {
+    pub fn is_stranded(&self, device_addresses: &[std::net::IpAddr]) -> bool {
+        self.pipe.is_stranded(device_addresses)
+    }
+
     pub fn connect(
         registry: &Registry,
         token: Token,
@@ -168,7 +173,7 @@ impl HttpConn {
             heard: false,
             keep_alive: true,
             hedged_at: None,
-            cellular: false,
+            cellular: None,
             bytes_in: 0,
             bytes_out: 0,
         }

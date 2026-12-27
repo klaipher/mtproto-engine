@@ -106,7 +106,8 @@ pub struct Connection {
     /// Any packet of the server's arrived, a handshake step included.
     pub heard_from_server: bool,
     pub received_bytes: bool,
-    pub cellular: bool,
+    /// None: as the device's own path is (`Pipe::is_cellular`).
+    pub cellular: Option<bool>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     written_total: u64,
@@ -220,7 +221,7 @@ impl Connection {
             received_packet: false,
             heard_from_server: false,
             received_bytes: false,
-            cellular: false,
+            cellular: None,
             bytes_in: 0,
             bytes_out: 0,
             written_total: 0,
@@ -236,6 +237,10 @@ impl Connection {
     /// own: it says nothing about TCP getting through.
     pub fn is_host_stream(&self) -> bool {
         self.pipe.is_host()
+    }
+
+    pub fn is_stranded(&self, device_addresses: &[std::net::IpAddr]) -> bool {
+        self.pipe.is_stranded(device_addresses)
     }
 
     pub fn is_established(&self) -> bool {
