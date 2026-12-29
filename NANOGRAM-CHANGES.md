@@ -9,6 +9,11 @@ Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 + 
 `git diff 0ba93d87..nanogram --stat`: 2026-12-06 (after the merge of 0ba93d87; the same changes as against 39ca2bc4
 before it).
 
+### The C header states buffer lengths and lifetimes (2026-12-29)
+
+Annotations for Clang and the Swift importer (`counted_by`, `noescape`), empty for other compilers; no code or ABI change. A host in Swift gets
+bounds-checked `Span` calls instead of pointer and length pairs.
+
 ### Early renewal of the temporary key (2026-12-29)
 - What: `Engine::renew_temporary_key`, `mt_session_renew_temporary_key`; C ABI 6.
 - Why: the host knows when it next needs a session (a background message sync); the engine only knows the key's lifetime.

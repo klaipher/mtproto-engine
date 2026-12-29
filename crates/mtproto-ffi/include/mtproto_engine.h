@@ -4,6 +4,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Bounds and lifetime of the pointers, for Clang and the Swift importer; nothing where they are unknown. The pointed-to
+   data of every __noescape parameter is copied before the call returns. */
+#if defined(__has_include)
+#if __has_include(<ptrcheck.h>)
+#include <ptrcheck.h>
+#endif
+#if __has_include(<sys/cdefs.h>)
+#include <sys/cdefs.h>
+#endif
+#endif
+#ifndef __counted_by
+#define __counted_by(count)
+#endif
+#ifndef __sized_by
+#define __sized_by(size)
+#endif
+#ifndef __noescape
+#define __noescape
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,12 +34,12 @@ typedef uint64_t MTSessionHandle;
 typedef uint64_t MTRequestId;
 
 typedef struct {
-    const uint8_t *data;
+    const uint8_t *__sized_by(length) data;
     size_t length;
 } MTBytes;
 
 typedef struct {
-    const char *data;
+    const char *__sized_by(length) data;
     size_t length;
 } MTString;
 
@@ -41,7 +61,7 @@ typedef struct {
     int32_t expires_at;
     /* The permanent key id it is bound to, 0 when unknown: an offer bound to another key is refused. */
     int64_t bound_to;
-    const MTSaltEntry *salts;
+    const MTSaltEntry *__counted_by(salt_count) salts;
     size_t salt_count;
     uint8_t has_init_hash;
     MTString init_hash;
@@ -104,16 +124,16 @@ typedef struct {
     int16_t obfuscation_dc_id;
     uint8_t role;
     uint8_t framing;
-    const MTAddress *addresses;
+    const MTAddress *__counted_by(address_count) addresses;
     size_t address_count;
     MTProxy proxy;
     MTBytes auth_key;
-    const MTSaltEntry *salts;
+    const MTSaltEntry *__counted_by(salt_count) salts;
     size_t salt_count;
     uint8_t has_init_hash;
     MTString init_hash;
     uint8_t generate_key;
-    const MTString *public_keys_pem;
+    const MTString *__counted_by(public_key_count) public_keys_pem;
     size_t public_key_count;
     int32_t temp_key_expires_in;
     const MTEnvironment *environment;
@@ -271,7 +291,7 @@ typedef struct {
     double value2;
     int64_t integer1;
     int64_t integer2;
-    const MTSaltEntry *salts;
+    const MTSaltEntry *__counted_by(salt_count) salts;
     size_t salt_count;
 } MTEvent;
 
@@ -320,7 +340,7 @@ typedef struct {
    mt_stream_* any more; the close callbacks it gets during mt_engine_destroy only let it free the
    streams. */
 typedef struct {
-    void (*open)(void *context, uint64_t stream, const MTStreamTarget *target);
+    void (*open)(void *context, uint64_t stream, const MTStreamTarget *__noescape target);
     /* Bytes to send in order; confirm them with mt_stream_sent once the platform took them. */
     void (*write)(void *context, uint64_t stream, MTBytes bytes);
     /* The engine is done with the stream; it is not reported on any more. Also during mt_engine_destroy. */
@@ -330,7 +350,7 @@ typedef struct {
 } MTStreamHost;
 
 /* NULL removes the host; routes that need one are then not tried. */
-void mt_engine_set_stream_host(MTEngine *engine, const MTStreamHost *host);
+void mt_engine_set_stream_host(MTEngine *engine, const MTStreamHost *__noescape host);
 /* The stream is open (TLS done): bytes may go both ways. */
 void mt_stream_opened(MTEngine *engine, uint64_t stream);
 /* 1 while the host may go on receiving; 0: stop until the resume callback. */
@@ -339,18 +359,18 @@ void mt_stream_sent(MTEngine *engine, uint64_t stream, size_t count);
 /* The stream ended, cleanly when error is empty; before mt_stream_opened, it could not be opened. */
 void mt_stream_closed(MTEngine *engine, uint64_t stream, MTString error);
 
-MTSessionHandle mt_session_create(MTEngine *engine, const MTSessionSetup *setup);
+MTSessionHandle mt_session_create(MTEngine *engine, const MTSessionSetup *__noescape setup);
 void mt_session_destroy(MTEngine *engine, MTSessionHandle session);
-void mt_session_send(MTEngine *engine, MTSessionHandle session, const MTRequest *request);
+void mt_session_send(MTEngine *engine, MTSessionHandle session, const MTRequest *__noescape request);
 void mt_session_cancel(MTEngine *engine, MTSessionHandle session, MTRequestId request);
 void mt_session_set_paused(MTEngine *engine, MTSessionHandle session, uint8_t paused);
 void mt_session_set_online(MTEngine *engine, MTSessionHandle session, uint8_t online);
 /* The session awaits a launch lead (MTRequestFlagLead): only it and a temporary key's bind go until its round ends. */
 void mt_session_await_lead(MTEngine *engine, MTSessionHandle session);
-void mt_session_set_auth_key(MTEngine *engine, MTSessionHandle session, MTBytes key, const MTSaltEntry *salts, size_t salt_count, uint8_t has_init_hash, MTString init_hash);
-void mt_session_set_addresses(MTEngine *engine, MTSessionHandle session, const MTAddress *addresses, size_t count);
+void mt_session_set_auth_key(MTEngine *engine, MTSessionHandle session, MTBytes key, const MTSaltEntry *__counted_by(salt_count) __noescape salts, size_t salt_count, uint8_t has_init_hash, MTString init_hash);
+void mt_session_set_addresses(MTEngine *engine, MTSessionHandle session, const MTAddress *__counted_by(count) __noescape addresses, size_t count);
 void mt_session_set_obfuscation_dc_id(MTEngine *engine, MTSessionHandle session, int16_t dc_id);
-void mt_session_set_proxy(MTEngine *engine, MTSessionHandle session, const MTProxy *proxy);
+void mt_session_set_proxy(MTEngine *engine, MTSessionHandle session, const MTProxy *__noescape proxy);
 
 enum {
     MTTransportTcp = 0,
@@ -375,7 +395,7 @@ typedef struct {
 } MTWebEndpoint;
 
 /* NULL: none. */
-void mt_session_set_web_endpoint(MTEngine *engine, MTSessionHandle session, const MTWebEndpoint *endpoint);
+void mt_session_set_web_endpoint(MTEngine *engine, MTSessionHandle session, const MTWebEndpoint *__noescape endpoint);
 /* Telegram Web's own endpoints for the session's datacenter: {pluto,venus,aurora,vesta,flora}.web.telegram.org
    (the -1 fronts for sessions other than the main one), /apiws and /apiw1, or /apiws_test and
    /apiw_test1 for the test servers. */
@@ -387,17 +407,17 @@ void mt_session_use_telegram_web(MTEngine *engine, MTSessionHandle session, uint
    permanent key (AuthKeyRequired) instead of making one. temporary_key, when not NULL, is a key
    already bound to the permanent key: the session starts under it without a handshake. */
 uint8_t mt_session_enable_pfs(MTEngine *engine, MTSessionHandle session, int32_t lifetime,
-                           const MTString *public_keys_pem, size_t public_key_count,
-                           uint8_t make_permanent_key, const MTTemporaryKey *temporary_key);
+                           const MTString *__counted_by(public_key_count) __noescape public_keys_pem, size_t public_key_count,
+                           uint8_t make_permanent_key, const MTTemporaryKey *__noescape temporary_key);
 /* With PFS on (ABI 6): a bound temporary key with less than min_remaining_seconds left is replaced now; requests
    the server may have fail as TEMP_KEY_ROTATED. Nothing while binding, destroying or switching to PFS. */
 void mt_session_renew_temporary_key(MTEngine *engine, MTSessionHandle session, int32_t min_remaining_seconds);
 /* A temporary key bound to the session's permanent key elsewhere: the session takes it at once when
    it has no key in use, otherwise the next time it needs a new one. */
-void mt_session_offer_temporary_key(MTEngine *engine, MTSessionHandle session, const MTTemporaryKey *key);
+void mt_session_offer_temporary_key(MTEngine *engine, MTSessionHandle session, const MTTemporaryKey *__noescape key);
 /* PFS with the permanent key from the host: whether this session may make one itself while it has none. */
 void mt_session_allow_permanent_key(MTEngine *engine, MTSessionHandle session, uint8_t allowed);
-void mt_session_update_environment(MTEngine *engine, MTSessionHandle session, const MTEnvironment *environment, const MTRequest *noop);
+void mt_session_update_environment(MTEngine *engine, MTSessionHandle session, const MTEnvironment *__noescape environment, const MTRequest *__noescape noop);
 void mt_session_set_auth_token_ready(MTEngine *engine, MTSessionHandle session, uint8_t ready);
 void mt_session_resolve_apns(MTEngine *engine, MTSessionHandle session, MTRequestId request, MTString nonce, MTString secret);
 void mt_session_resolve_recaptcha(MTEngine *engine, MTSessionHandle session, MTRequestId request, MTString token);
