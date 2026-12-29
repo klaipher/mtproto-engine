@@ -116,7 +116,7 @@ fn c_abi_end_to_end() {
     let sink: &'static Sink = Box::leak(Box::default());
     let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), None) };
     assert!(!engine.is_null());
-    assert_eq!(mt_engine_abi_version(), 5);
+    assert_eq!(mt_engine_abi_version(), 6);
     let session = with_setup(&server, &key, |setup| unsafe { mt_session_create(engine, setup) });
     assert_ne!(session, 0);
     let mut expected = Vec::new();

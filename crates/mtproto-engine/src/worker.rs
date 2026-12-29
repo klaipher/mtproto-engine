@@ -67,6 +67,7 @@ pub enum Command {
     SetWebEndpoint(SessionHandle, Option<Box<crate::types::WebEndpoint>>),
     UseTelegramWeb(SessionHandle, bool),
     EnablePfs(SessionHandle, Box<crate::types::PfsSetup>),
+    RenewTemporaryKey(SessionHandle, f64),
     OfferTemporaryKey(SessionHandle, Box<crate::types::BoundTemporaryKey>),
     AllowPermanentKey(SessionHandle, bool),
     UpdateEnvironment(SessionHandle, Box<ApiEnvironment>, Option<RpcRequest>),
@@ -464,6 +465,11 @@ impl Worker {
                 Command::EnablePfs(handle, setup) => {
                     if let Some(session) = self.sessions.get_mut(&handle) {
                         session.enable_pfs(*setup, now, self.poll.registry(), &self.callbacks, &mut self.rng);
+                    }
+                }
+                Command::RenewTemporaryKey(handle, min_remaining) => {
+                    if let Some(session) = self.sessions.get_mut(&handle) {
+                        session.renew_temporary_key(min_remaining, now, &self.callbacks);
                     }
                 }
                 Command::OfferTemporaryKey(handle, key) => {

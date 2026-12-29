@@ -9,6 +9,13 @@ Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 + 
 `git diff 0ba93d87..nanogram --stat`: 2026-12-06 (after the merge of 0ba93d87; the same changes as against 39ca2bc4
 before it).
 
+### Early renewal of the temporary key (2026-12-29)
+- What: `Engine::renew_temporary_key`, `mt_session_renew_temporary_key`; C ABI 6.
+- Why: the host knows when it next needs a session (a background message sync); the engine only knows the key's lifetime.
+- Where: `crates/mtproto-engine/src/{session_pfs,session_runtime,worker,lib}.rs`, `crates/mtproto-ffi`.
+- Upstream: could go upstream as is. Sync: a new ABI version of upstream's collides with our 6; renumber ours and move
+  all three hosts.
+
 ### Path changes, NAT64 and what counts as cellular (2026-12-27)
 - What: `mt_engine_path_changed`, `drop_stranded`, `ipv4_unroutable` with `resolver::synthesize`, `cellular: Option<bool>`
   (see CHANGELOG.md).

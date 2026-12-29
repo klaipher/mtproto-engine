@@ -21,7 +21,7 @@ use mtproto_engine::{
     TransportPreference, WebEndpoint,
 };
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// `MTEvent.flags` of `MTEventKindReleased`: the request may have reached the server.
 pub const RELEASED_MAY_HAVE_RUN: u32 = 1 << 0;
@@ -1138,6 +1138,19 @@ pub unsafe extern "C" fn mt_session_enable_pfs(
         SessionHandle(session),
         PfsSetup { lifetime, public_keys, permanent_key_from_host: make_permanent_key == 0, temporary_key },
     ))
+}
+
+/// With PFS on: a bound temporary key with less than `min_remaining_seconds` left is replaced now (ABI 6).
+/// Requests the server may have fail as TEMP_KEY_ROTATED. Nothing while binding, destroying or switching to PFS.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mt_session_renew_temporary_key(
+    pointer: *mut MTEngine,
+    session: u64,
+    min_remaining_seconds: i32,
+) {
+    if let Some(engine) = unsafe { engine(pointer) } {
+        engine.renew_temporary_key(SessionHandle(session), f64::from(min_remaining_seconds));
+    }
 }
 
 /// A temporary key bound to the session's permanent key elsewhere: taken instead of making one when

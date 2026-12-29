@@ -116,6 +116,25 @@ impl PfsState {
         self.regenerate_at = now.mono;
     }
 
+    /// The host asks for a fresh temporary key ahead of a moment it wants to find one (before the night, so that
+    /// the morning does not start with a handshake). Only a bound key with less than `min_remaining` seconds left
+    /// goes; returns what was left. An offer that would not last either is forgotten.
+    pub(super) fn renew_temporary_key(&mut self, min_remaining: f64, server_now: f64, now: Now) -> Option<f64> {
+        if !self.bound || self.binding || self.destroying || self.switch_by.is_some() || self.need_regenerate {
+            return None;
+        }
+        let remaining = self.temp_expires_at? - server_now;
+        if remaining >= min_remaining {
+            return None;
+        }
+        if self.offered.as_ref().is_some_and(|offer| f64::from(offer.expires_at) - server_now < min_remaining) {
+            self.offered = None;
+        }
+        self.need_regenerate = true;
+        self.regenerate_at = now.mono;
+        Some(remaining)
+    }
+
     /// The host turns PFS on while the session runs it only to check its permanent key: the session
     /// goes on with the host's PFS, and the next temporary key is made with its lifetime and reported.
     pub(super) fn take_over_key_check(&mut self, setup: crate::types::PfsSetup) -> bool {
@@ -957,5 +976,33 @@ impl SessionRuntime {
         } else {
             hard.max(now.mono)
         })
+    }
+}
+
+#[cfg(test)]
+mod renew_tests {
+    use super::*;
+
+    fn bound_key() -> PfsState {
+        PfsState { bound: true, temp_expires_at: Some(7_200.0), ..PfsState::default() }
+    }
+
+    #[test]
+    fn only_a_settled_bound_key_near_its_end_is_renewed() {
+        let now = Now { mono: 10.0, unix: 0.0 };
+        assert_eq!(bound_key().renew_temporary_key(43_200.0, 0.0, now), Some(7_200.0));
+        assert_eq!(bound_key().renew_temporary_key(3_600.0, 0.0, now), None);
+        let changes: [fn(&mut PfsState); 5] = [
+            |pfs| pfs.bound = false,
+            |pfs| pfs.binding = true,
+            |pfs| pfs.destroying = true,
+            |pfs| pfs.switch_by = Some(20.0),
+            |pfs| pfs.need_regenerate = true,
+        ];
+        for change in changes {
+            let mut pfs = bound_key();
+            change(&mut pfs);
+            assert_eq!(pfs.renew_temporary_key(43_200.0, 0.0, now), None);
+        }
     }
 }

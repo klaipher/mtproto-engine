@@ -242,3 +242,47 @@ fn auto_does_not_leave_a_working_slow_tcp_path_while_keys_are_made() {
         }
     }
 }
+
+/// One call under a temporary key of `lifetime` seconds, then the host's renewal with a 12 h limit.
+fn renew_after_one_call(lifetime: i32) -> (usize, usize) {
+    let server = server();
+    let collector = Arc::new(Collector::default());
+    let engine = engine(&collector);
+    let session = engine.create_session(pfs_setup(&server, Some(random_key(400)), lifetime));
+    engine.send(session, request(1, 1));
+    assert!(collector.wait(WAIT, |events| completions(events) == 1));
+    let before = temporary_keys_created(&collector);
+    engine.renew_temporary_key(session, 43_200.0);
+    std::thread::sleep(Duration::from_secs(2));
+    engine.send(session, request(2, 2));
+    assert!(collector.wait(WAIT, |events| completions(events) == 2));
+    let after = temporary_keys_created(&collector);
+    engine.shutdown();
+    (before, after)
+}
+
+#[test]
+fn a_renewal_replaces_a_key_with_two_hours_left_and_keeps_one_with_twenty() {
+    assert_eq!(renew_after_one_call(7_200), (1, 2));
+    assert_eq!(renew_after_one_call(72_000), (1, 1));
+}
+
+#[test]
+fn a_call_open_at_a_renewal_comes_back_as_temp_key_rotated() {
+    let server = server();
+    let collector = Arc::new(Collector::default());
+    let engine = engine(&collector);
+    let session = engine.create_session(pfs_setup(&server, Some(random_key(400)), 7_200));
+    engine.send(session, request(1, 1));
+    assert!(collector.wait(WAIT, |events| completions(events) == 1));
+    engine.send(session, request(2, TAG_NEVER));
+    std::thread::sleep(Duration::from_secs(1));
+    engine.renew_temporary_key(session, 43_200.0);
+    assert!(collector.wait(WAIT, |events| {
+        events.iter().any(|(_, event)| {
+            matches!(event, EngineEvent::Rpc(RpcEvent::Failed { id, message, .. })
+                if *id == RequestId(2) && message == "TEMP_KEY_ROTATED")
+        })
+    }));
+    engine.shutdown();
+}

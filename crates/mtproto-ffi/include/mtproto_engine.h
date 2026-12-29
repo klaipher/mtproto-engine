@@ -389,6 +389,9 @@ void mt_session_use_telegram_web(MTEngine *engine, MTSessionHandle session, uint
 uint8_t mt_session_enable_pfs(MTEngine *engine, MTSessionHandle session, int32_t lifetime,
                            const MTString *public_keys_pem, size_t public_key_count,
                            uint8_t make_permanent_key, const MTTemporaryKey *temporary_key);
+/* With PFS on (ABI 6): a bound temporary key with less than min_remaining_seconds left is replaced now; requests
+   the server may have fail as TEMP_KEY_ROTATED. Nothing while binding, destroying or switching to PFS. */
+void mt_session_renew_temporary_key(MTEngine *engine, MTSessionHandle session, int32_t min_remaining_seconds);
 /* A temporary key bound to the session's permanent key elsewhere: the session takes it at once when
    it has no key in use, otherwise the next time it needs a new one. */
 void mt_session_offer_temporary_key(MTEngine *engine, MTSessionHandle session, const MTTemporaryKey *key);

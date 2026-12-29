@@ -649,8 +649,8 @@ exactly as `MTTcpConnection` does; iOS only.
 The C ABI in `crates/mtproto-ffi/include/mtproto_engine.h` follows these rules. Any other host must
 follow them too.
 
-- **Version.** `mt_engine_abi_version()` must equal the version the host was built against (5: ABI 5
-  added `mt_session_drain` and `MTEventKindReleased`).
+- **Version.** `mt_engine_abi_version()` must equal the version the host was built against (6: ABI 5
+  added `mt_session_drain` and `MTEventKindReleased`, ABI 6 `mt_session_renew_temporary_key`).
 - **Engine.** `mt_engine_create` returns an owned pointer. `mt_engine_destroy` releases it:
   - Delivery stops at once. A secret payload that is already queued is zeroized, not delivered.
   - The worker threads are shut down and joined.

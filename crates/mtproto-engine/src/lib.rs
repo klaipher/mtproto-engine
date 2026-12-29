@@ -245,6 +245,11 @@ impl Engine {
         true
     }
 
+    /// With PFS on: a bound temporary key with less than `min_remaining` seconds left is replaced now.
+    pub fn renew_temporary_key(&self, handle: SessionHandle, min_remaining: f64) {
+        self.post(handle, Command::RenewTemporaryKey(handle, min_remaining));
+    }
+
     /// A temporary key already bound to the session's permanent key, made by another session or kept
     /// from an earlier run: the session takes it instead of making one whenever it needs a new key.
     pub fn offer_temporary_key(&self, handle: SessionHandle, key: BoundTemporaryKey) {

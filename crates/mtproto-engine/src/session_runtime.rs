@@ -805,6 +805,23 @@ impl SessionRuntime {
         }
     }
 
+    /// `renew_temporary_key` of the host: nothing without PFS. `drive_pfs` makes the new key; requests the server
+    /// may have fail as `TEMP_KEY_ROTATED`.
+    pub fn renew_temporary_key(&mut self, min_remaining: f64, now: Now, callbacks: &Arc<dyn EngineCallbacks>) {
+        let server_now = now.unix + self.time_difference();
+        let Some(remaining) = self.pfs.as_mut().and_then(|pfs| pfs.renew_temporary_key(min_remaining, server_now, now))
+        else {
+            return;
+        };
+        self.log(
+            callbacks,
+            LogLevel::Info,
+            &format!(
+                "renewing the temporary key on the host's request: {remaining:.0} s left, less than {min_remaining:.0} s"
+            ),
+        );
+    }
+
     pub fn update_environment(&mut self, environment: ApiEnvironment, noop: Option<RpcRequest>, now: Now) {
         self.setup.environment = Some(environment.clone());
         if let Some(rpc) = &mut self.rpc {

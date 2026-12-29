@@ -7,6 +7,13 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-29, r1230: the host can renew the temporary key early. `Engine::renew_temporary_key` /
+  `mt_session_renew_temporary_key(min_remaining_seconds)`: a bound temporary key with less than that left is replaced now,
+  so a message sync in the background or in the morning does not start with a handshake. Nothing without PFS or while
+  binding, destroying or switching. Requests the server may have fail as `TEMP_KEY_ROTATED`, as at any rotation. **C ABI 5
+  -> 6: the hosts (Swift bridge, Android `EngineHost.cpp`) check the version and must move together with the pin.**
+  - Tests: `pfs_rotation.rs` (two new), `session_pfs.rs::renew_tests`; the whole workspace passed on the host.
+
 - 2026-12-27, r1227: three gaps against a platform networking stack, closed in the engine.
   - `Engine::path_changed(cellular)` / `mt_engine_path_changed` (additive, ABI version stays 5): the host reports every
     path change; each session whose connection is bound to an address the device no longer has reconnects at once

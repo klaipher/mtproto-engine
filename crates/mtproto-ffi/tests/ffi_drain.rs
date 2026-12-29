@@ -155,5 +155,5 @@ fn the_header_declares_the_drain_abi() {
     assert!(header.contains("MTReleasedMayHaveRun = 1 << 0,"));
     assert!(header.contains("void mt_session_drain(MTEngine *engine, MTSessionHandle session, double deadline);"));
     assert_eq!(RELEASED_MAY_HAVE_RUN, 1);
-    assert_eq!(mt_engine_abi_version(), 5);
+    assert_eq!(mt_engine_abi_version(), 6);
 }
