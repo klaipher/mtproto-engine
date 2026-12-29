@@ -29,6 +29,9 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 - 2026-12-29, r1230: the C header says how long each buffer is, and which pointers are not kept after the
   call (`counted_by`, `noescape`, for Clang only; nothing for other compilers). Swift 6.4 then offers bounds-checked
   `Span` calls. No code or ABI change.
+- 2026-12-29, r1230: the C header's `noescape` marks take effect (`MT_NOESCAPE`): `__noescape` comes from <lifetimebound.h>, which the
+  header did not include, so it was empty and Swift offered only unsafe buffer pointers. `mt_session_set_auth_key` now has a
+  `Span` form that is clean under strict memory safety. No code or ABI change.
 
 - 2026-12-29, r1230: the host can renew the temporary key early. `Engine::renew_temporary_key` /
   `mt_session_renew_temporary_key(min_remaining_seconds)`: a bound temporary key with less than that left is replaced now,
