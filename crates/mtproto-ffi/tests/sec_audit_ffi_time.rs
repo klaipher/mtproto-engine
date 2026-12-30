@@ -16,9 +16,12 @@ struct Sink {
 }
 
 unsafe extern "C" fn record(context: *mut c_void, _session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     if !event.payload.is_null() {
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
     }
     if event.kind == 1 {
@@ -46,9 +49,11 @@ fn completes(sink: &Sink, id: u64, seconds: u64) -> bool {
 }
 
 fn send(engine: *mut MTEngine, session: u64, tag: u32) -> u64 {
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let id = unsafe { mt_engine_next_request_id(engine) };
     let body = call(tag, &[tag as u8; 3]);
     let request = MTRequest { id, body: bytes(&body), flags: 1 | 4, expected_response_size: 0, invoke_after: 0 };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_send(engine, session, &request) };
     id
 }
@@ -59,6 +64,7 @@ fn non_finite_time_differences_from_the_host_do_not_stall_the_session() {
     let server =
         TestServer::start(vec![key.clone()], ServerOptions { validate_msg_id_time: true, ..ServerOptions::default() });
     let sink: &'static Sink = Box::leak(Box::default());
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(record), None) };
     let host = server.address.ip().to_string();
     let address = MTAddress {
@@ -104,13 +110,17 @@ fn non_finite_time_differences_from_the_host_do_not_stall_the_session() {
             pfs_make_permanent_key: 0,
             pfs_temporary_key: std::ptr::null(),
         };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let session = unsafe { mt_session_create(engine, &setup) };
         let first = send(engine, session, 1);
         assert!(completes(sink, first, 15), "created with {difference}");
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_set_time_difference(engine, session, difference) };
         let second = send(engine, session, 2);
         assert!(completes(sink, second, 15), "set to {difference}");
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_destroy(engine, session) };
     }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
 }

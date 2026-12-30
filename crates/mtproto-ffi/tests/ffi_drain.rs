@@ -23,9 +23,12 @@ struct Sink {
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, _session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     if !event.payload.is_null() {
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
     }
     sink.events.lock().unwrap().push(Seen {
@@ -69,6 +72,7 @@ fn a_drained_session_releases_its_requests_then_closes() {
     let key = random_key(91);
     let server = TestServer::start(vec![key.clone()], ServerOptions::default());
     let sink: &'static Sink = Box::leak(Box::default());
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(1, sink as *const Sink as *mut c_void, Some(on_event), None) };
     assert!(!engine.is_null());
     let host = server.address.ip().to_string();
@@ -110,12 +114,15 @@ fn a_drained_session_releases_its_requests_then_closes() {
         pfs_make_permanent_key: 0,
         pfs_temporary_key: std::ptr::null(),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = unsafe { mt_session_create(engine, &setup) };
     assert_ne!(session, 0);
     let send = |tag: u32| {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(engine) };
         let body = call(tag, &id.to_le_bytes());
         let request = MTRequest { id, body: bytes(&body), flags: 0, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(engine, session, &request) };
         id
     };
@@ -130,6 +137,7 @@ fn a_drained_session_releases_its_requests_then_closes() {
     {
         std::thread::sleep(Duration::from_millis(5));
     }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_drain(engine, session, 0.5) };
     let late = send(7);
     assert!(sink.wait(Duration::from_secs(10), |events| events.iter().any(|e| e.kind == KIND_CLOSED)));
@@ -143,7 +151,9 @@ fn a_drained_session_releases_its_requests_then_closes() {
     let closed_index = events.iter().position(|e| e.kind == KIND_CLOSED).unwrap();
     let never_index = events.iter().position(|e| e.kind == KIND_RELEASED && e.request == never).unwrap();
     assert!(never_index < closed_index, "every release comes before Closed");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(engine, session) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
     assert_eq!(server.with_stats(|stats| stats.executions.get(&TAG_NEVER).copied().unwrap_or(0)), 1);
 }

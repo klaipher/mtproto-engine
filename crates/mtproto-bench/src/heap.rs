@@ -34,8 +34,10 @@ fn count(delta: isize) {
 
 pub struct CountingAlloc;
 
+// SAFETY: every call goes to the system allocator as it came; only counters are touched besides.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on to the system allocator as it came
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             count(layout.size() as isize);
@@ -44,6 +46,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on to the system allocator as it came
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             count(layout.size() as isize);
@@ -52,11 +55,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: `pointer` was allocated here, by the system allocator, with this layout
         unsafe { System.dealloc(pointer, layout) };
         count(-(layout.size() as isize));
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `pointer`, `layout` and `new_size` are the caller's, under GlobalAlloc's own contract
         let moved = unsafe { System.realloc(pointer, layout, new_size) };
         if !moved.is_null() {
             count(new_size as isize - layout.size() as isize);

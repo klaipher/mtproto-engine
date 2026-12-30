@@ -35,15 +35,19 @@ impl Context {
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, _session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let context = unsafe { &*(context as *const Context) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     if !event.payload.is_null() {
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
     }
     if event.kind == 1 {
         if let Some(sink) = &context.destroy_on_completion {
             let engine = std::mem::replace(&mut *sink.0.write().unwrap(), 0);
             if engine != 0 {
+                // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
                 unsafe { mt_engine_destroy(engine as *mut MTEngine) };
                 context.open_after_destroy.store(context.host.open_streams(), Ordering::SeqCst);
                 context.destroyed.store(true, Ordering::SeqCst);
@@ -58,12 +62,15 @@ fn text(value: MTString) -> String {
     if value.data.is_null() {
         return String::new();
     }
+    // SAFETY: the engine's text or bytes: its pointer and length, valid for the length of the callback
     String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(value.data, value.length) }).into_owned()
 }
 
 unsafe extern "C" fn open(context: *mut c_void, stream: u64, target: *const MTStreamTarget) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let context = unsafe { &*(context as *const Context) };
     context.note_host_call();
+    // SAFETY: the engine passes a valid value for the length of the callback
     let target = unsafe { &*target };
     let alpn = text(target.alpn);
     let target = StreamTarget {
@@ -77,19 +84,23 @@ unsafe extern "C" fn open(context: *mut c_void, stream: u64, target: *const MTSt
 }
 
 unsafe extern "C" fn write(context: *mut c_void, stream: u64, bytes: MTBytes) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let context = unsafe { &*(context as *const Context) };
     context.note_host_call();
+    // SAFETY: the engine's text or bytes: its pointer and length, valid for the length of the callback
     let data = unsafe { std::slice::from_raw_parts(bytes.data, bytes.length) };
     mtproto_engine::StreamHost::write(context.host.as_ref(), StreamId(stream), data);
 }
 
 unsafe extern "C" fn close(context: *mut c_void, stream: u64) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let context = unsafe { &*(context as *const Context) };
     context.note_host_call();
     mtproto_engine::StreamHost::close(context.host.as_ref(), StreamId(stream));
 }
 
 unsafe extern "C" fn resume(context: *mut c_void, stream: u64) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let context = unsafe { &*(context as *const Context) };
     context.note_host_call();
     mtproto_engine::StreamHost::resume(context.host.as_ref(), StreamId(stream));
@@ -112,20 +123,24 @@ impl FfiSink {
 
 impl StreamSink for FfiSink {
     fn opened(&self, stream: StreamId) {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         self.with(|engine| unsafe { mt_stream_opened(engine, stream.0) });
     }
 
     fn received(&self, stream: StreamId, bytes: &[u8]) -> bool {
         let bytes = MTBytes { data: bytes.as_ptr(), length: bytes.len() };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         self.with(|engine| unsafe { mt_stream_received(engine, stream.0, bytes) }) != 0
     }
 
     fn sent(&self, stream: StreamId, count: usize) {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         self.with(|engine| unsafe { mt_stream_sent(engine, stream.0, count) });
     }
 
     fn closed(&self, stream: StreamId, error: Option<String>) {
         let error = error.unwrap_or_default();
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         self.with(|engine| unsafe { mt_stream_closed(engine, stream.0, string(&error)) });
     }
 }
@@ -191,7 +206,9 @@ fn start_session(engine: *mut MTEngine, key: &AuthKey, dead: SocketAddr, front: 
         pfs_make_permanent_key: 0,
         pfs_temporary_key: std::ptr::null(),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = unsafe { mt_session_create(engine, &setup) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_transport(engine, session, 2, 0) };
     let endpoint = MTWebEndpoint {
         host: string(WEB_FRONT_NAME),
@@ -200,6 +217,7 @@ fn start_session(engine: *mut MTEngine, key: &AuthKey, dead: SocketAddr, front: 
         address: string("127.0.0.1"),
         ws_path: string("/apiws"),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_web_endpoint(engine, session, &endpoint) };
     session
 }
@@ -207,9 +225,11 @@ fn start_session(engine: *mut MTEngine, key: &AuthKey, dead: SocketAddr, front: 
 fn send_calls(engine: *mut MTEngine, session: u64) -> Vec<u64> {
     let mut ids = Vec::new();
     for tag in 1..=4u32 {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(engine) };
         let body = call(tag, &[tag as u8; 3]);
         let request = MTRequest { id, body: bytes(&body), flags: 0, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(engine, session, &request) };
         ids.push(id);
     }
@@ -232,10 +252,12 @@ fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() 
     let front = WebFront::start(server.address);
     let dead = blackhole();
     let context: &'static Context = Box::leak(Box::default());
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(1, context as *const Context as *mut c_void, Some(on_event), None) };
     assert!(!engine.is_null());
     context.host.attach_sink(FfiSink::new(engine));
     let callbacks = MTStreamHost { open: Some(open), write: Some(write), close: Some(close), resume: Some(resume) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_set_stream_host(engine, &callbacks) };
 
     let session = start_session(engine, &key, dead, &front);
@@ -256,8 +278,11 @@ fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() 
         && target.alpn == ["http/1.1"]
         && target.host == "127.0.0.1"));
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_use_telegram_web(engine, session, 0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(engine, session) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(context.host.open_streams(), 0, "streams are let go after the engine is destroyed too");
@@ -275,10 +300,12 @@ fn a_destroy_from_a_callback_lets_go_of_the_host_streams_before_it_returns() {
     let sink = FfiSink::new(std::ptr::null_mut());
     let context: &'static Context =
         Box::leak(Box::new(Context { destroy_on_completion: Some(sink.clone()), ..Context::default() }));
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(1, context as *const Context as *mut c_void, Some(on_event), None) };
     assert!(!engine.is_null());
     context.host.attach_sink(sink.clone());
     let callbacks = MTStreamHost { open: Some(open), write: Some(write), close: Some(close), resume: Some(resume) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_set_stream_host(engine, &callbacks) };
     let session = start_session(engine, &key, dead, &front);
     // The callback destroys the engine only after every call here was made.

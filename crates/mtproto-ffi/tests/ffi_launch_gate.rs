@@ -15,7 +15,9 @@ struct Sink {
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, _session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     sink.events.lock().unwrap().push((event.kind, event.request_id, event.integer1));
     sink.changed.notify_all();
@@ -52,6 +54,7 @@ fn the_lead_goes_before_what_was_queued_ahead_of_it() {
     let key = random_key(97);
     let server = TestServer::start(vec![key.clone()], ServerOptions::default());
     let sink: &'static Sink = Box::leak(Box::default());
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(1, sink as *const Sink as *mut c_void, Some(on_event), None) };
     assert!(!engine.is_null());
     let host = server.address.ip().to_string();
@@ -65,7 +68,14 @@ fn the_lead_goes_before_what_was_queued_ahead_of_it() {
         framing: 0,
         addresses: &address,
         address_count: 1,
-        proxy: MTProxy { kind: 0, host: string(""), port: 0, username: string(""), password: string(""), secret: bytes(&[]) },
+        proxy: MTProxy {
+            kind: 0,
+            host: string(""),
+            port: 0,
+            username: string(""),
+            password: string(""),
+            secret: bytes(&[]),
+        },
         auth_key: bytes(key.bytes()),
         salts: &salt,
         salt_count: 1,
@@ -86,32 +96,40 @@ fn the_lead_goes_before_what_was_queued_ahead_of_it() {
         pfs_make_permanent_key: 0,
         pfs_temporary_key: std::ptr::null(),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = unsafe { mt_session_create(engine, &setup) };
     assert_ne!(session, 0);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_await_lead(engine, session) };
     let send = |tag: u32, flags: u32| {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(engine) };
         let body = call(tag, &id.to_le_bytes());
         let request = MTRequest { id, body: bytes(&body), flags, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(engine, session, &request) };
         id
     };
     // Paused, so both are queued before anything goes: the plain one first.
     let plain = send(7, 0);
     let lead = send(7, FLAG_LEAD);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_paused(engine, session, 0) };
     assert!(sink.wait(Duration::from_secs(10), |events| {
         [plain, lead].iter().all(|id| events.iter().any(|(kind, request, _)| *kind == KIND_COMPLETED && request == id))
     }));
     let events = sink.events.lock().unwrap().clone();
-    let msg_id = |id: u64| events.iter().find(|(kind, request, _)| *kind == KIND_COMPLETED && *request == id).unwrap().2;
+    let msg_id =
+        |id: u64| events.iter().find(|(kind, request, _)| *kind == KIND_COMPLETED && *request == id).unwrap().2;
     assert!(
         msg_id(plain) > msg_id(lead),
         "the plain request, queued first, went out after the lead: {:#x} vs {:#x}",
         msg_id(plain),
         msg_id(lead)
     );
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(engine, session) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
 }
 

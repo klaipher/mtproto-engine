@@ -37,14 +37,23 @@ impl Sink {
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     let payload = if event.payload.is_null() {
         Vec::new()
     } else {
-        let data =
-            unsafe { std::slice::from_raw_parts(mt_buffer_data(event.payload), mt_buffer_length(event.payload)) }
-                .to_vec();
+        let data = {
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let data = unsafe { mt_buffer_data(event.payload) };
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let length = unsafe { mt_buffer_length(event.payload) };
+            // SAFETY: the buffer's own pointer and length; it is not freed while the slice is read
+            unsafe { std::slice::from_raw_parts(data, length) }
+        }
+        .to_vec();
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
         data
     };
@@ -98,6 +107,7 @@ struct Host {
 impl Host {
     fn new(server: &TestServer) -> Self {
         let sink: &'static Sink = Box::leak(Box::default());
+        // SAFETY: the context outlives the engine and the callbacks have the interface's types
         let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), None) };
         Self {
             engine,
@@ -140,7 +150,9 @@ impl Host {
             pfs_make_permanent_key: 0,
             pfs_temporary_key: std::ptr::null(),
         };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let session = unsafe { mt_session_create(self.engine, &setup) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_set_transport(self.engine, session, 2, 0) };
         session
     }
@@ -156,6 +168,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_engine_destroy(self.engine) };
     }
 }
@@ -175,6 +188,7 @@ fn a_key_only_session_reports_its_permanent_key_with_the_dc_of_its_handshake() {
     assert_eq!(server.with_stats(|stats| stats.handshake_dcs.clone()), vec![(10002, false)]);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(server.with_stats(|stats| stats.handshakes), 1, "nothing but the one key");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(host.engine, session) };
 }
 
@@ -192,6 +206,7 @@ fn a_key_only_session_makes_the_permanent_key_over_http_when_tcp_is_blackholed()
     assert_eq!((created[0].flags, created[0].code), (AUTH_KEY_CREATED_PERMANENT, 2));
     assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
     assert!(server.with_stats(|stats| stats.http.requests) > 0, "the handshake went over HTTP");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(host.engine, session) };
 }
 
@@ -203,6 +218,7 @@ fn a_key_made_by_a_key_only_session_serves_a_pfs_session_that_reports_temporary_
     let host = Host::new(&server);
     let maker = host.key_maker(2);
     let created = host.created(maker, Duration::from_secs(15));
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(host.engine, maker) };
     let permanent = created.first().expect("the permanent key").payload.clone();
 
@@ -236,10 +252,13 @@ fn a_key_made_by_a_key_only_session_serves_a_pfs_session_that_reports_temporary_
         pfs_make_permanent_key: 0,
         pfs_temporary_key: std::ptr::null(),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = unsafe { mt_session_create(host.engine, &setup) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let id = unsafe { mt_engine_next_request_id(host.engine) };
     let body = call(5, &[5]);
     let request = MTRequest { id, body: bytes(&body), flags: 1 | 4, expected_response_size: 0, invoke_after: 0 };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_send(host.engine, session, &request) };
     let events = host
         .sink
@@ -254,5 +273,6 @@ fn a_key_made_by_a_key_only_session_serves_a_pfs_session_that_reports_temporary_
         server.with_stats(|stats| stats.executed_under.contains(&(5, permanent_id))),
         "the call ran under the key the key-only session made"
     );
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(host.engine, session) };
 }

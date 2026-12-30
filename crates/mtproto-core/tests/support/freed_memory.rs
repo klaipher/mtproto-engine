@@ -47,10 +47,15 @@ unsafe extern "C" {
 /// The engine names its threads `mtproto-main`, `mtproto-worker-N` and `mtproto-resolver`.
 pub fn is_engine_thread() -> bool {
     let mut name = [0 as core::ffi::c_char; 64];
-    let read = unsafe { pthread_getname_np(pthread_self(), name.as_mut_ptr(), name.len()) };
+    // SAFETY: takes nothing and returns this thread's own handle.
+    let this = unsafe { pthread_self() };
+    // SAFETY: a live thread and a buffer of `name.len()` bytes to write its name into.
+    let read = unsafe { pthread_getname_np(this, name.as_mut_ptr(), name.len()) };
     read == 0 && name[..8].iter().map(|byte| *byte as u8).eq(*b"mtproto-")
 }
 
+/// # Safety
+/// `pointer` must be readable for `length` bytes.
 unsafe fn scan(pointer: *const u8, length: usize) {
     if length < NEEDLE_LEN || !armed() {
         return;
@@ -60,10 +65,12 @@ unsafe fn scan(pointer: *const u8, length: usize) {
         return;
     }
     for offset in 0..=length - NEEDLE_LEN {
-        let low = unsafe { core::ptr::read_unaligned(pointer.add(offset) as *const u64) };
+        // SAFETY: offset + NEEDLE_LEN <= length, readable by the caller's contract.
+        let window = unsafe { pointer.add(offset) }.cast::<[u64; 2]>();
+        // SAFETY: the NEEDLE_LEN = 16 bytes at `window`, inside the block; no alignment is asked.
+        let [low, high] = unsafe { window.read_unaligned() };
         for (index, needle) in NEEDLES.iter().enumerate().take(count) {
             if low == needle[0].load(Ordering::Relaxed) {
-                let high = unsafe { core::ptr::read_unaligned(pointer.add(offset + 8) as *const u64) };
                 if high == needle[1].load(Ordering::Relaxed) {
                     HITS.fetch_or(1 << index, Ordering::AcqRel);
                 }
@@ -72,32 +79,39 @@ unsafe fn scan(pointer: *const u8, length: usize) {
     }
 }
 
+// SAFETY: every block comes from and goes back to the system allocator; the scan only reads it first.
 unsafe impl GlobalAlloc for FreedMemoryScanner {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on to the system allocator as it came
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's layout, passed on to the system allocator as it came
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe {
-            scan(pointer, layout.size());
-            System.dealloc(pointer, layout);
-        }
+        // SAFETY: `pointer` is a live block of `layout.size()` bytes, by the contract of dealloc.
+        unsafe { scan(pointer, layout.size()) };
+        // SAFETY: allocated here, by the system allocator, with this layout.
+        unsafe { System.dealloc(pointer, layout) };
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        unsafe {
-            let moved = System.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
-            if !moved.is_null() {
-                core::ptr::copy_nonoverlapping(pointer, moved, layout.size().min(new_size));
-                scan(pointer, layout.size());
-                System.dealloc(pointer, layout);
-            }
-            moved
+        // SAFETY: the alignment is that of a live layout and `new_size` fits it, by the contract of realloc.
+        let grown = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        // SAFETY: `new_size` is not zero, by the same contract.
+        let moved = unsafe { System.alloc(grown) };
+        if !moved.is_null() {
+            // SAFETY: two separate blocks, each at least as long as the shorter length.
+            unsafe { core::ptr::copy_nonoverlapping(pointer, moved, layout.size().min(new_size)) };
+            // SAFETY: the old block is still live and `layout.size()` long.
+            unsafe { scan(pointer, layout.size()) };
+            // SAFETY: allocated here with this layout, and replaced by `moved`.
+            unsafe { System.dealloc(pointer, layout) };
         }
+        moved
     }
 }
 
@@ -197,10 +211,11 @@ fn stop() {
 pub fn free_unwiped_copy<T>(value: &T) {
     let size = core::mem::size_of::<T>();
     let mut copy = Vec::<u8>::with_capacity(size);
-    unsafe {
-        core::ptr::copy_nonoverlapping(value as *const T as *const u8, copy.as_mut_ptr(), size);
-        copy.set_len(size);
-    }
+    // SAFETY: `value` is `size` bytes long and the new vector has room for them.
+    unsafe { core::ptr::copy_nonoverlapping(value as *const T as *const u8, copy.as_mut_ptr(), size) };
+    // SAFETY: the first `size` bytes, within the capacity, were just written. Padding bytes of `T` may be
+    // uninitialised; the copy is only freed and scanned, never read as values.
+    unsafe { copy.set_len(size) };
     // Without this an optimised build may drop the allocation altogether, and nothing is freed to look at.
     core::hint::black_box(&copy);
     drop(copy);

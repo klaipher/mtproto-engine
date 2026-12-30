@@ -731,7 +731,9 @@ fn key_object(keys: &[(&str, &mtproto_engine::mtproto_core::auth_key::AuthKey)])
 #[allow(unsafe_code)]
 fn wait_with_usage(pid: u32) -> (f64, f64, String) {
     let mut status = 0;
+    // SAFETY: a C struct of integers: all zeroes is a value of it
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `status` and `usage` are live locals to fill
     unsafe { libc::wait4(pid as i32, &mut status, 0, &mut usage) };
     let cpu = usage.ru_utime.tv_sec as f64
         + usage.ru_utime.tv_usec as f64 * 1e-6

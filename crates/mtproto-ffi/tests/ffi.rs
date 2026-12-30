@@ -16,20 +16,30 @@ struct Sink {
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     let payload = if event.payload.is_null() {
         Vec::new()
     } else {
-        let data =
-            unsafe { std::slice::from_raw_parts(mt_buffer_data(event.payload), mt_buffer_length(event.payload)) }
-                .to_vec();
+        let data = {
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let data = unsafe { mt_buffer_data(event.payload) };
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let length = unsafe { mt_buffer_length(event.payload) };
+            // SAFETY: the buffer's own pointer and length; it is not freed while the slice is read
+            unsafe { std::slice::from_raw_parts(data, length) }
+        }
+        .to_vec();
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
         data
     };
     let text = if event.text.data.is_null() {
         String::new()
     } else {
+        // SAFETY: the engine's text or bytes: its pointer and length, valid for the length of the callback
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(event.text.data, event.text.length) }).into_owned()
     };
     sink.events.lock().unwrap().push((session, event.kind, event.request_id, event.code, payload, text));
@@ -114,17 +124,21 @@ fn c_abi_end_to_end() {
     let key = random_key(77);
     let server = TestServer::start(vec![key.clone()], ServerOptions::default());
     let sink: &'static Sink = Box::leak(Box::default());
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), None) };
     assert!(!engine.is_null());
     assert_eq!(mt_engine_abi_version(), 6);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = with_setup(&server, &key, |setup| unsafe { mt_session_create(engine, setup) });
     assert_ne!(session, 0);
     let mut expected = Vec::new();
     for tag in 1..=10u32 {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(engine) };
         let body = call(tag, &[tag as u8; 3]);
         let request =
             MTRequest { id, body: bytes(&body), flags: 1 | 4 | 8, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(engine, session, &request) };
         expected.push((id, tag));
     }
@@ -144,7 +158,9 @@ fn c_abi_end_to_end() {
     assert!(events.iter().any(|e| e.1 == 3), "quick acks");
     assert!(events.iter().any(|e| e.1 == 18), "connection state");
     drop(events);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(engine, session) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
 }
 
@@ -157,13 +173,16 @@ struct LogSink {
 }
 
 unsafe extern "C" fn on_log(context: *mut c_void, level: i32, message: MTString) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const (Sink, LogSink)) };
+    // SAFETY: the engine's text or bytes: its pointer and length, valid for the length of the callback
     let text =
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(message.data, message.length) }).into_owned();
     sink.1.lines.lock().unwrap().push((level, text));
 }
 
 unsafe extern "C" fn log_filter(context: *mut c_void, level: i32) -> u8 {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const (Sink, LogSink)) };
     sink.1.asked.lock().unwrap().push(level);
     let keeps_info = sink.1.keeps_info.load(std::sync::atomic::Ordering::Relaxed);
@@ -172,7 +191,9 @@ unsafe extern "C" fn log_filter(context: *mut c_void, level: i32) -> u8 {
 }
 
 unsafe extern "C" fn on_event_pair(context: *mut c_void, session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let pair = unsafe { &*(context as *const (Sink, LogSink)) };
+    // SAFETY: the first half of the leaked pair is a Sink, and `event` is the engine's, passed on.
     unsafe { on_event(&pair.0 as *const Sink as *mut c_void, session, event) };
 }
 
@@ -183,19 +204,25 @@ fn trace_with_filter(keeps_info: Option<bool>, keeps_debug: bool) -> (Vec<(i32, 
     let server = TestServer::start(vec![key.clone()], ServerOptions::default());
     let pair: &'static (Sink, LogSink) = Box::leak(Box::default());
     let context = pair as *const (Sink, LogSink) as *mut c_void;
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(1, context, Some(on_event_pair), Some(on_log)) };
     assert!(!engine.is_null());
     if let Some(keeps_info) = keeps_info {
         pair.1.keeps_info.store(keeps_info, std::sync::atomic::Ordering::Relaxed);
         pair.1.keeps_debug.store(keeps_debug, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_engine_set_log_filter(engine, Some(log_filter)) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_engine_set_log_filter(engine, None) };
     }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = with_setup(&server, &key, |setup| unsafe { mt_session_create(engine, setup) });
     for tag in 1..=5u32 {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(engine) };
         let body = call(tag, &[tag as u8; 3]);
         let request = MTRequest { id, body: bytes(&body), flags: 0, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(engine, session, &request) };
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -205,7 +232,9 @@ fn trace_with_filter(keeps_info: Option<bool>, keeps_debug: bool) -> (Vec<(i32, 
     }
     assert_eq!(events.iter().filter(|e| e.1 == 1).count(), 5);
     drop(events);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(engine, session) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
     let lines = pair.1.lines.lock().unwrap().clone();
     let asked = pair.1.asked.lock().unwrap().clone();
@@ -233,19 +262,24 @@ fn log_filter_decides_whether_the_query_trace_is_formatted() {
     let (lines, asked) = trace_with_filter(Some(true), false);
     assert!(asked.contains(&3), "the engine asked for debug: {asked:?}");
     assert!(!lines.iter().any(|(_, line)| is_trace(line)), "{lines:#?}");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_set_log_filter(std::ptr::null_mut(), Some(log_filter)) };
 }
 
 #[test]
 fn null_pointers_are_ignored() {
-    unsafe {
-        mt_engine_destroy(std::ptr::null_mut());
-        assert_eq!(mt_session_create(std::ptr::null_mut(), std::ptr::null()), 0);
-        mt_session_send(std::ptr::null_mut(), 1, std::ptr::null());
-        mt_buffer_free(std::ptr::null_mut());
-        assert_eq!(mt_buffer_length(std::ptr::null()), 0);
-        assert!(mt_buffer_data(std::ptr::null()).is_null());
-    }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_destroy(std::ptr::null_mut()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    assert_eq!(unsafe { mt_session_create(std::ptr::null_mut(), std::ptr::null()) }, 0);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_send(std::ptr::null_mut(), 1, std::ptr::null()) };
+    // SAFETY: the payload came with this event and is freed once
+    unsafe { mt_buffer_free(std::ptr::null_mut()) };
+    // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+    assert_eq!(unsafe { mt_buffer_length(std::ptr::null()) }, 0);
+    // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+    assert!(unsafe { mt_buffer_data(std::ptr::null()) }.is_null());
 }
 
 #[test]

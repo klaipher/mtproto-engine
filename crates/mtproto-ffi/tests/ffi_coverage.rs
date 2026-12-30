@@ -51,24 +51,35 @@ fn text_of(value: MTString) -> String {
     if value.data.is_null() {
         return String::new();
     }
+    // SAFETY: the engine's text or bytes: its pointer and length, valid for the length of the callback
     String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(value.data, value.length) }).into_owned()
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     let payload = if event.payload.is_null() {
         Vec::new()
     } else {
-        let data =
-            unsafe { std::slice::from_raw_parts(mt_buffer_data(event.payload), mt_buffer_length(event.payload)) }
-                .to_vec();
+        let data = {
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let data = unsafe { mt_buffer_data(event.payload) };
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let length = unsafe { mt_buffer_length(event.payload) };
+            // SAFETY: the buffer's own pointer and length; it is not freed while the slice is read
+            unsafe { std::slice::from_raw_parts(data, length) }
+        }
+        .to_vec();
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
         data
     };
     let salts = if event.salts.is_null() {
         Vec::new()
     } else {
+        // SAFETY: not null (checked above): the event's salts are `salt_count` entries, valid for the callback
         unsafe { std::slice::from_raw_parts(event.salts, event.salt_count) }
             .iter()
             .map(|salt| (salt.salt, salt.valid_since, salt.valid_until))
@@ -92,6 +103,7 @@ unsafe extern "C" fn on_event(context: *mut c_void, session: u64, event: *const 
 }
 
 unsafe extern "C" fn on_log(context: *mut c_void, level: i32, message: MTString) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
     sink.logs.lock().unwrap().push((level, text_of(message)));
 }
@@ -163,6 +175,7 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         let sink: &'static Sink = Box::leak(Box::default());
+        // SAFETY: the context outlives the engine and the callbacks have the interface's types
         let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), Some(on_log)) };
         assert!(!engine.is_null());
         Self { engine, sink }
@@ -202,15 +215,18 @@ impl Rig {
             pfs_make_permanent_key: 0,
             pfs_temporary_key: std::ptr::null(),
         };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let session = unsafe { mt_session_create(self.engine, &setup) };
         assert_ne!(session, 0);
         session
     }
 
     fn send(&self, session: u64, tag: u32, payload: &[u8], flags: u32) -> u64 {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(self.engine) };
         let body = call(tag, payload);
         let request = MTRequest { id, body: bytes(&body), flags, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(self.engine, session, &request) };
         id
     }
@@ -222,6 +238,7 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_engine_destroy(self.engine) };
     }
 }
@@ -236,42 +253,74 @@ fn every_entry_point_ignores_a_null_engine() {
     let null = std::ptr::null_mut();
     let none = MTString { data: std::ptr::null(), length: 0 };
     let nothing = MTBytes { data: std::ptr::null(), length: 0 };
-    unsafe {
-        assert_eq!(mt_engine_next_request_id(null), 0);
-        mt_engine_set_network_available(null, 1);
-        mt_engine_set_network(null, nothing);
-        mt_engine_path_changed(null, 1);
-        mt_engine_set_route_memory(null, nothing);
-        mt_engine_set_stream_host(null, std::ptr::null());
-        mt_stream_opened(null, 1);
-        assert_eq!(mt_stream_received(null, 1, nothing), 0, "nothing more may be received");
-        mt_stream_sent(null, 1, 10);
-        mt_stream_closed(null, 1, none);
-        mt_session_set_web_endpoint(null, 1, std::ptr::null());
-        mt_session_use_telegram_web(null, 1, 0);
-        mt_engine_reset_connections(null);
-        mt_session_destroy(null, 1);
-        mt_session_cancel(null, 1, 1);
-        mt_session_set_paused(null, 1, 1);
-        mt_session_set_online(null, 1, 1);
-        mt_session_set_auth_key(null, 1, nothing, std::ptr::null(), 0, 0, none);
-        mt_session_set_addresses(null, 1, std::ptr::null(), 0);
-        mt_session_set_obfuscation_dc_id(null, 1, 2);
-        mt_session_set_proxy(null, 1, std::ptr::null());
-        assert_eq!(mt_session_enable_pfs(null, 1, 3600, std::ptr::null(), 0, 0, std::ptr::null()), 0);
-        mt_session_offer_temporary_key(null, 1, std::ptr::null());
-        mt_session_allow_permanent_key(null, 1, 1);
-        mt_session_set_transport(null, 1, 1, 80);
-        mt_session_update_environment(null, 1, std::ptr::null(), std::ptr::null());
-        mt_session_set_auth_token_ready(null, 1, 1);
-        mt_session_resolve_apns(null, 1, 1, none, none);
-        mt_session_resolve_recaptcha(null, 1, 1, none);
-        mt_session_fail_request(null, 1, 1, 400, none);
-        mt_session_decide_retry(null, 1, 1, 1);
-        mt_session_invalidate_initialization(null, 1);
-        mt_session_set_time_difference(null, 1, 0.0);
-        mt_session_destroy_auth_key(null, 1);
-    }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    assert_eq!(unsafe { mt_engine_next_request_id(null) }, 0);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_set_network_available(null, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_set_network(null, nothing) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_path_changed(null, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_set_route_memory(null, nothing) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_set_stream_host(null, std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_stream_opened(null, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    assert_eq!(unsafe { mt_stream_received(null, 1, nothing) }, 0, "nothing more may be received");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_stream_sent(null, 1, 10) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_stream_closed(null, 1, none) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_web_endpoint(null, 1, std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_use_telegram_web(null, 1, 0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_reset_connections(null) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_destroy(null, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_cancel(null, 1, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_paused(null, 1, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_online(null, 1, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_auth_key(null, 1, nothing, std::ptr::null(), 0, 0, none) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_addresses(null, 1, std::ptr::null(), 0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_obfuscation_dc_id(null, 1, 2) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_proxy(null, 1, std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    assert_eq!(unsafe { mt_session_enable_pfs(null, 1, 3600, std::ptr::null(), 0, 0, std::ptr::null()) }, 0);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_offer_temporary_key(null, 1, std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_allow_permanent_key(null, 1, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_transport(null, 1, 1, 80) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_update_environment(null, 1, std::ptr::null(), std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_auth_token_ready(null, 1, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_resolve_apns(null, 1, 1, none, none) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_resolve_recaptcha(null, 1, 1, none) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_fail_request(null, 1, 1, 400, none) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_decide_retry(null, 1, 1, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_invalidate_initialization(null, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_time_difference(null, 1, 0.0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_destroy_auth_key(null, 1) };
 }
 
 #[test]
@@ -280,19 +329,23 @@ fn null_arguments_to_a_live_engine_are_ignored() {
     let server = TestServer::start(vec![random_key(3)], ServerOptions::default());
     let key = random_key(3);
     let session = rig.session(&server, Some(key.bytes()), 0, 0, &[]);
-    unsafe {
-        mt_session_send(rig.engine, session, std::ptr::null());
-        mt_session_update_environment(rig.engine, session, std::ptr::null(), std::ptr::null());
-        mt_session_offer_temporary_key(rig.engine, session, std::ptr::null());
-        assert_eq!(
-            mt_session_enable_pfs(rig.engine, session, 3600, std::ptr::null(), 0, 0, std::ptr::null()),
-            0,
-            "PFS needs a public key to make temporary keys with"
-        );
-        mt_session_set_web_endpoint(rig.engine, session, std::ptr::null());
-    }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_send(rig.engine, session, std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_update_environment(rig.engine, session, std::ptr::null(), std::ptr::null()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_offer_temporary_key(rig.engine, session, std::ptr::null()) };
+    assert_eq!(
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_session_enable_pfs(rig.engine, session, 3600, std::ptr::null(), 0, 0, std::ptr::null()) },
+        0,
+        "PFS needs a public key to make temporary keys with"
+    );
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_set_web_endpoint(rig.engine, session, std::ptr::null()) };
     let id = rig.send(session, 1, &[7], 0);
     assert!(rig.completed(id, 10), "null arguments changed nothing");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_auth_key(rig.engine, session, bytes(&[1, 2, 3]), std::ptr::null(), 0, 0, string("")) };
     assert!(
         rig.sink.find(10, |event| event.session == session && event.kind == AUTH_KEY_REQUIRED).is_some(),
@@ -302,6 +355,7 @@ fn null_arguments_to_a_live_engine_are_ignored() {
     assert!(!rig.completed(waiting, 1), "nothing goes out without a key");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
     let salt = MTSaltEntry { salt: SERVER_SALT, valid_since: now - 60.0, valid_until: now + 3600.0 };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_auth_key(rig.engine, session, bytes(key.bytes()), &salt, 1, 1, string("hash")) };
     assert!(rig.completed(waiting, 10), "the host's key lets the call through");
 }
@@ -320,43 +374,57 @@ fn host_controls_change_what_the_session_does() {
     let inits = server.with_stats(|stats| stats.init_connections);
 
     let updated = environment("hash2");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_update_environment(rig.engine, session, &updated, std::ptr::null()) };
     let second = rig.send(session, 2, &[2], 0);
     assert!(rig.completed(second, 10));
     assert!(rig.sink.find(5, |event| event.kind == INIT_HASH_STORED && event.text == "hash2").is_some());
     assert_eq!(server.with_stats(|stats| stats.init_connections), inits + 1, "a new environment is sent again");
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_invalidate_initialization(rig.engine, session) };
     let third = rig.send(session, 3, &[3], 0);
     assert!(rig.completed(third, 10));
     assert_eq!(server.with_stats(|stats| stats.init_connections), inits + 2, "and again once invalidated");
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_paused(rig.engine, session, 1) };
     std::thread::sleep(Duration::from_millis(200));
     let paused = rig.send(session, 4, &[4], 0);
     assert!(!rig.completed(paused, 1), "a paused session sends nothing");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_paused(rig.engine, session, 0) };
     assert!(rig.completed(paused, 10), "and resumes when unpaused");
 
     let never = rig.send(session, TAG_NEVER, &[], 0);
     std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_fail_request(rig.engine, session, never, 400, string("HOST_GAVE_UP")) };
     let failed = rig.sink.find(5, |event| event.kind == FAILED && event.request_id == never).expect("failed");
     assert_eq!((failed.code, failed.text.as_str()), (400, "HOST_GAVE_UP"));
 
     let cancelled = rig.send(session, TAG_NEVER, &[], 0);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_cancel(rig.engine, session, cancelled) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_online(rig.engine, session, 0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_online(rig.engine, session, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_auth_token_ready(rig.engine, session, 1) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_resolve_apns(rig.engine, session, 999, string("nonce"), string("secret")) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_resolve_recaptcha(rig.engine, session, 999, string("token")) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_time_difference(rig.engine, session, 0.0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_decide_retry(rig.engine, session, 999, 1) };
     let after = rig.send(session, 5, &[5], 0);
     assert!(rig.completed(after, 10), "controls about unknown requests change nothing");
     let events = rig.sink.wait(0, |_| true);
     assert!(!events.iter().any(|event| event.request_id == cancelled), "a cancelled request reports nothing");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(rig.engine, session) };
 }
 
@@ -383,6 +451,7 @@ fn rpc_events_cross_the_c_abi_with_their_fields() {
     assert_eq!((question.code, question.text.as_str()), (500, "INTERNAL_SERVER_ERROR"));
     assert_eq!(question.integer2, 1, "one server error so far");
     assert!(question.text2.is_empty(), "no flood wait text");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_decide_retry(rig.engine, session, delegated, 1) };
     assert!(rig.completed(delegated, 15), "retried on the host's word");
 
@@ -429,6 +498,7 @@ fn rpc_events_cross_the_c_abi_with_their_fields() {
     assert!(state.flags & 1 != 0, "the network is available while connected");
     assert!(rig.sink.logs.lock().unwrap().iter().all(|(level, _)| (0..=3).contains(level)));
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy_auth_key(rig.engine, session) };
     let destroyed = rig.sink.find(10, |event| event.kind == AUTH_KEY_DESTROYED).expect("destroyed");
     assert!((0..=2).contains(&destroyed.code));
@@ -448,6 +518,7 @@ fn a_worker_without_an_auth_token_asks_the_host_for_one() {
         rig.sink.find(1, |event| event.kind == FAILED && event.request_id == id).is_none(),
         "the request waits for the token instead of failing"
     );
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_fail_request(rig.engine, worker, id, 401, string("NO_TOKEN")) };
     let failed = rig.sink.find(5, |event| event.kind == FAILED && event.request_id == id).expect("failed");
     assert_eq!(failed.text, "NO_TOKEN");
@@ -463,7 +534,9 @@ fn routing_controls_move_the_session() {
     let id = rig.send(session, 7, &[], 0);
     assert!(rig.completed(id, 10));
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_obfuscation_dc_id(rig.engine, session, -7) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_reset_connections(rig.engine) };
     let id = rig.send(session, 8, &[], 0);
     assert!(rig.completed(id, 10));
@@ -471,7 +544,9 @@ fn routing_controls_move_the_session() {
 
     let host = second.address.ip().to_string();
     let addresses = [MTAddress { host: string(&host), port: second.address.port(), secret: bytes(&[]) }];
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_addresses(rig.engine, session, addresses.as_ptr(), addresses.len()) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_reset_connections(rig.engine) };
     let id = rig.send(session, 9, &[], 0);
     assert!(rig.completed(id, 10));
@@ -491,16 +566,20 @@ fn routing_controls_move_the_session() {
             password: string(if kind == 3 { "pass" } else { "" }),
             secret: bytes(if kind == 2 || kind == 4 { &secret } else { &[] }),
         };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_set_proxy(rig.engine, session, &proxy) };
     }
     let behind_proxy = rig.send(session, 10, &[], 0);
     assert!(!rig.completed(behind_proxy, 1), "nothing gets through a proxy that is not there");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_proxy(rig.engine, session, std::ptr::null()) };
     assert!(rig.completed(behind_proxy, 15), "removing the proxy lets the call through");
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_set_network_available(rig.engine, 0) };
     let offline = rig.send(session, 11, &[], 0);
     assert!(!rig.completed(offline, 1), "no network, no connection");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_set_network_available(rig.engine, 1) };
     assert!(rig.completed(offline, 15));
     assert!(rig.sink.find(5, |event| event.kind == CONNECTION_STATE && event.flags & 1 == 0).is_some());
@@ -509,24 +588,39 @@ fn routing_controls_move_the_session() {
 #[test]
 fn route_memory_and_streams_from_the_host_are_taken_safely() {
     let rig = Rig::new();
-    unsafe {
-        mt_engine_path_changed(rig.engine, 0);
-        mt_engine_set_network(rig.engine, bytes(b"home-wifi"));
-        mt_engine_set_route_memory(rig.engine, bytes(&[0xff; 64]));
+    {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_engine_path_changed(rig.engine, 0) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_engine_set_network(rig.engine, bytes(b"home-wifi")) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_engine_set_route_memory(rig.engine, bytes(&[0xff; 64])) };
         let mut memory = vec![1u8, 1, 6];
         memory.extend_from_slice(b"office");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         memory.extend_from_slice(&(now - 10.0).to_le_bytes());
         memory.extend_from_slice(&0f64.to_le_bytes());
         memory.extend_from_slice(&(now - 10.0).to_le_bytes());
-        mt_engine_set_route_memory(rig.engine, bytes(&memory));
-        mt_engine_set_network(rig.engine, bytes(b"office"));
-        mt_engine_set_network(rig.engine, bytes(&[]));
-        mt_stream_opened(rig.engine, 12345);
-        assert_eq!(mt_stream_received(rig.engine, 12345, bytes(&[1, 2, 3])), 1, "an unknown stream is not throttled");
-        mt_stream_sent(rig.engine, 12345, 3);
-        mt_stream_closed(rig.engine, 12345, string("connection reset"));
-        mt_stream_closed(rig.engine, 12346, MTString { data: std::ptr::null(), length: 0 });
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_engine_set_route_memory(rig.engine, bytes(&memory)) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_engine_set_network(rig.engine, bytes(b"office")) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_engine_set_network(rig.engine, bytes(&[])) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_stream_opened(rig.engine, 12345) };
+        assert_eq!(
+            // SAFETY: a live engine and a slice of this test.
+            unsafe { mt_stream_received(rig.engine, 12345, bytes(&[1, 2, 3])) },
+            1,
+            "an unknown stream is not throttled"
+        );
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_stream_sent(rig.engine, 12345, 3) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_stream_closed(rig.engine, 12345, string("connection reset")) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_stream_closed(rig.engine, 12346, MTString { data: std::ptr::null(), length: 0 }) };
         let endpoint = MTWebEndpoint {
             host: string("venus.web.telegram.org"),
             port: 443,
@@ -534,8 +628,10 @@ fn route_memory_and_streams_from_the_host_are_taken_safely() {
             address: string("127.0.0.1"),
             ws_path: string("/apiws"),
         };
-        mt_session_set_web_endpoint(rig.engine, 77, &endpoint);
-        mt_session_use_telegram_web(rig.engine, 77, 1);
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_session_set_web_endpoint(rig.engine, 77, &endpoint) };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+        unsafe { mt_session_use_telegram_web(rig.engine, 77, 1) };
     }
     let key = random_key(45);
     let server = TestServer::start(vec![key.clone()], ServerOptions::default());
@@ -588,7 +684,9 @@ fn key_lifecycle_events_cross_the_c_abi() {
     assert_eq!(invalid.code, -404);
 
     let pfs = rig.session(&server, Some(key.bytes()), 0, 0, &[]);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_allow_permanent_key(rig.engine, pfs, 0) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let enabled = unsafe { mt_session_enable_pfs(rig.engine, pfs, 86_400, pems.as_ptr(), 1, 0, std::ptr::null()) };
     assert_eq!(enabled, 1);
     let call = rig.send(pfs, 5, &[], 0);

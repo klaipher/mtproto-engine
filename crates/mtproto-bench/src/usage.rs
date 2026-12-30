@@ -96,13 +96,11 @@ impl Usage {
         // SAFETY: an all-zero RusageInfoV6 is valid; the kernel writes at most sizeof(rusage_info_v6)
         // bytes, which the struct (with `rest`) exceeds.
         let mut info: RusageInfoV6 = unsafe { std::mem::zeroed() };
-        let status = unsafe {
-            libc::proc_pid_rusage(
-                libc::getpid(),
-                RUSAGE_INFO_V6,
-                (&mut info as *mut RusageInfoV6).cast::<libc::rusage_info_t>(),
-            )
-        };
+        // SAFETY: takes nothing and cannot fail.
+        let process = unsafe { libc::getpid() };
+        let buffer = (&mut info as *mut RusageInfoV6).cast::<libc::rusage_info_t>();
+        // SAFETY: the kernel writes a rusage_info_v6 into `info`, which is at least that large.
+        let status = unsafe { libc::proc_pid_rusage(process, RUSAGE_INFO_V6, buffer) };
         if status != 0 {
             return None;
         }
@@ -198,7 +196,9 @@ mod tests {
         assert!(spent.instructions > 20_000_000, "{spent:?}");
         assert!(spent.cycles > 0 && spent.cpu > 0.0, "{spent:?}");
         // The CPU time the kernel reports here agrees with getrusage's.
+        // SAFETY: a C struct of integers: all zeroes is a value of it
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a live rusage to fill
         unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
         let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
         let getrusage = seconds(usage.ru_utime) + seconds(usage.ru_stime);

@@ -20,12 +20,14 @@ static CREATED_KEY: Mutex<Option<usize>> = Mutex::new(None);
 static COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn keep_the_key(_context: *mut c_void, _session: u64, event: *const MTEvent) {
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     if event.kind == AUTH_KEY_CREATED && !event.payload.is_null() {
         *CREATED_KEY.lock().unwrap() = Some(event.payload as usize);
         return;
     }
     if !event.payload.is_null() {
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
     }
     if event.kind == COMPLETED {
@@ -53,9 +55,11 @@ fn wait_until(done: impl Fn() -> bool) -> bool {
 }
 
 fn send_call(engine: *mut MTEngine, session: u64, tag: u32) {
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let id = unsafe { mt_engine_next_request_id(engine) };
     let body = call(tag, &[tag as u8; 4]);
     let request = MTRequest { id, body: bytes(&body), flags: 1, expected_response_size: 0, invoke_after: 0 };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_send(engine, session, &request) };
 }
 
@@ -71,6 +75,7 @@ fn a_created_key_is_wiped_when_the_host_frees_it_and_after_engine_destroy() {
             ..Default::default()
         },
     );
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(2, std::ptr::null_mut(), Some(keep_the_key), None) };
     assert!(!engine.is_null());
     let host = server.address.ip().to_string();
@@ -129,25 +134,36 @@ fn a_created_key_is_wiped_when_the_host_frees_it_and_after_engine_destroy() {
         pfs_make_permanent_key: 0,
         pfs_temporary_key: std::ptr::null(),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let session = unsafe { mt_session_create(engine, &setup) };
     assert_ne!(session, 0);
     send_call(engine, session, 1);
     assert!(wait_until(|| COMPLETIONS.load(Ordering::Acquire) >= 1 && CREATED_KEY.lock().unwrap().is_some()));
     let payload = CREATED_KEY.lock().unwrap().take().unwrap() as *mut MTBuffer;
-    let created: [u8; 256] = unsafe { std::slice::from_raw_parts(mt_buffer_data(payload), mt_buffer_length(payload)) }
-        .try_into()
-        .expect("a 256-byte key");
+    let created: [u8; 256] = {
+        // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+        let data = unsafe { mt_buffer_data(payload) };
+        // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+        let length = unsafe { mt_buffer_length(payload) };
+        // SAFETY: the buffer's own pointer and length; it is not freed while the slice is read
+        unsafe { std::slice::from_raw_parts(data, length) }
+    }
+    .try_into()
+    .expect("a 256-byte key");
 
     let mut watch = freed_memory::watch();
     watch.secret("created key", &created);
     freed_memory::only_threads(freed_memory::is_engine_thread);
     watch.arm();
     watch.arm_every_thread();
+    // SAFETY: the payload came with this event and is freed once
     unsafe { mt_buffer_free(payload) };
     let freed_by_host = watch.found();
     send_call(engine, session, 2);
     let completed = wait_until(|| COMPLETIONS.load(Ordering::Acquire) >= 2);
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_destroy(engine, session) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_engine_destroy(engine) };
     watch.stop();
     assert!(freed_by_host.is_empty(), "mt_buffer_free leaves the key in freed memory");

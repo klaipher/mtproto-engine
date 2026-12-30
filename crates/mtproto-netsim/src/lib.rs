@@ -533,6 +533,7 @@ impl ConnectionControl {
         }
         for stream in [&self.client, &self.upstream] {
             let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+            // SAFETY: a live socket, and a pointer to a live value with its own size.
             unsafe {
                 libc::setsockopt(
                     stream.as_raw_fd(),
@@ -809,6 +810,7 @@ fn socks5_accept(client: &mut TcpStream) -> Option<SocketAddr> {
 
 fn set_receive_buffer(socket: &impl AsRawFd, bytes: usize) {
     let value = bytes.min(i32::MAX as usize) as libc::c_int;
+    // SAFETY: a live socket, and a pointer to a live value with its own size.
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -844,6 +846,7 @@ fn handle_connection(mut client: TcpStream, upstream: Upstream, shared: Arc<Shar
     if outage || random.unit() < profile.refuse_probability {
         shared.refused.fetch_add(1, Ordering::Relaxed);
         let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        // SAFETY: a live socket, and a pointer to a live value with its own size.
         unsafe {
             libc::setsockopt(
                 client.as_raw_fd(),
@@ -1214,6 +1217,7 @@ mod tests {
         }
         let mut unsent: libc::c_int = 0;
         let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: a live socket; `unsent` and `length` are live locals of the sizes passed.
         unsafe {
             libc::getsockopt(
                 stream.as_raw_fd(),

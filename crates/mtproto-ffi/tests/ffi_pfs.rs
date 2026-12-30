@@ -34,14 +34,23 @@ impl Sink {
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, session: u64, event: *const MTEvent) {
+    // SAFETY: the context is the value given to mt_engine_create with this callback: it is leaked, so it outlives the engine
     let sink = unsafe { &*(context as *const Sink) };
+    // SAFETY: the engine passes a valid event for the length of the callback
     let event = unsafe { &*event };
     let payload = if event.payload.is_null() {
         Vec::new()
     } else {
-        let data =
-            unsafe { std::slice::from_raw_parts(mt_buffer_data(event.payload), mt_buffer_length(event.payload)) }
-                .to_vec();
+        let data = {
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let data = unsafe { mt_buffer_data(event.payload) };
+            // SAFETY: the payload is a live buffer of the engine, owned by this caller until mt_buffer_free
+            let length = unsafe { mt_buffer_length(event.payload) };
+            // SAFETY: the buffer's own pointer and length; it is not freed while the slice is read
+            unsafe { std::slice::from_raw_parts(data, length) }
+        }
+        .to_vec();
+        // SAFETY: the payload came with this event and is freed once
         unsafe { mt_buffer_free(event.payload) };
         data
     };
@@ -90,6 +99,7 @@ fn a_host_supplies_the_permanent_key_and_shares_bound_temporary_keys() {
         },
     );
     let sink: &'static Sink = Box::leak(Box::default());
+    // SAFETY: the context outlives the engine and the callbacks have the interface's types
     let engine = unsafe { mt_engine_create(2, sink as *const Sink as *mut c_void, Some(on_event), None) };
     let host = server.address.ip().to_string();
     let address = MTAddress { host: string(&host), port: server.address.port(), secret: bytes(&[]) };
@@ -143,17 +153,21 @@ fn a_host_supplies_the_permanent_key_and_shares_bound_temporary_keys() {
         pfs_temporary_key: temporary_key,
     };
     let send = |session: u64, tag: u32| -> u64 {
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         let id = unsafe { mt_engine_next_request_id(engine) };
         let body = call(tag, &[1, 2, 3]);
         let request = MTRequest { id, body: bytes(&body), flags: 1 | 4, expected_response_size: 0, invoke_after: 0 };
+        // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
         unsafe { mt_session_send(engine, session, &request) };
         id
     };
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let first = unsafe { mt_session_create(engine, &setup(std::ptr::null())) };
     let first_call = send(first, 1);
     sink.wait(|events| events.iter().any(|e| e.session == first && e.kind == AUTH_KEY_REQUIRED));
     assert_eq!(server.with_stats(|stats| stats.handshakes), 0, "no key is made before the host's");
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_auth_key(engine, first, bytes(perm.bytes()), &salt, 1, 0, string("")) };
     let events = sink.wait(|events| {
         events.iter().any(|e| e.session == first && e.kind == COMPLETED && e.request_id == first_call)
@@ -180,7 +194,9 @@ fn a_host_supplies_the_permanent_key_and_shares_bound_temporary_keys() {
         has_init_hash: 0,
         init_hash: string(""),
     };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let second = unsafe { mt_session_create(engine, &setup(&kept)) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_auth_key(engine, second, bytes(perm.bytes()), &salt, 1, 0, string("")) };
     let second_call = send(second, 2);
     let events = sink.wait(|events| {
@@ -191,8 +207,11 @@ fn a_host_supplies_the_permanent_key_and_shares_bound_temporary_keys() {
     assert_eq!((adopted.flags, adopted.integer1), (1, in_use.integer1), "the host's key, taken as it is");
     assert_eq!(server.with_stats(|stats| (stats.handshakes, stats.binds)), (1, 1), "no second handshake or bind");
 
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     let third = unsafe { mt_session_create(engine, &setup(std::ptr::null())) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_set_auth_key(engine, third, bytes(perm.bytes()), &salt, 1, 0, string("")) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
     unsafe { mt_session_offer_temporary_key(engine, third, &kept) };
     let third_call = send(third, 3);
     let events = sink
@@ -200,10 +219,12 @@ fn a_host_supplies_the_permanent_key_and_shares_bound_temporary_keys() {
     assert!(events.iter().any(|e| e.session == third && e.kind == TEMPORARY_KEY_IN_USE && e.flags == 1));
     assert_eq!(server.with_stats(|stats| stats.handshakes), 1, "the offer came before a handshake was needed");
 
-    unsafe {
-        mt_session_destroy(engine, first);
-        mt_session_destroy(engine, second);
-        mt_session_destroy(engine, third);
-        mt_engine_destroy(engine);
-    }
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_destroy(engine, first) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_destroy(engine, second) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_session_destroy(engine, third) };
+    // SAFETY: a live engine or null, and pointers to live values of this test or null, which the interface accepts
+    unsafe { mt_engine_destroy(engine) };
 }

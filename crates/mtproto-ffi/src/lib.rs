@@ -14,7 +14,7 @@
 
 // Unsafe code is this crate's job. Each block holds one unsafe operation and says why it is sound.
 #![allow(unsafe_code)]
-#![allow(clippy::missing_safety_doc)]
+#![deny(clippy::missing_safety_doc)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 // Nothing here may panic or wrap on what a caller or a server passes.
 #![cfg_attr(
@@ -795,6 +795,8 @@ pub extern "C" fn mt_engine_abi_version() -> u32 {
     ABI_VERSION
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_create(
     worker_threads: u32,
@@ -819,6 +821,8 @@ pub unsafe extern "C" fn mt_engine_create(
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_destroy(pointer: *mut MTEngine) {
     if pointer.is_null() {
@@ -837,6 +841,8 @@ pub unsafe extern "C" fn mt_engine_destroy(pointer: *mut MTEngine) {
     drop(unsafe { Box::from_raw(pointer) });
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_next_request_id(pointer: *mut MTEngine) -> u64 {
     // SAFETY: the header's rules for the engine pointer.
@@ -847,6 +853,9 @@ pub unsafe extern "C" fn mt_engine_next_request_id(pointer: *mut MTEngine) -> u6
 /// format lines the host would drop: its per-call query trace is skipped when `filter` says no to `Info`.
 /// Called from worker threads, before each such batch of lines. Takes effect once; later calls and a null
 /// `filter` are ignored. Without it every line is formatted and passed to `on_log`.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_set_log_filter(pointer: *mut MTEngine, filter: MTLogFilterCallback) {
     // SAFETY: the header's rules for the engine pointer.
@@ -855,6 +864,8 @@ pub unsafe extern "C" fn mt_engine_set_log_filter(pointer: *mut MTEngine, filter
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_set_network_available(pointer: *mut MTEngine, available: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -866,6 +877,9 @@ pub unsafe extern "C" fn mt_engine_set_network_available(pointer: *mut MTEngine,
 /// The device's path to the network changed, in any way: connections bound to an address the device no
 /// longer has reconnect now. `cellular`: the path is cellular data; traffic of a VPN's tunnel and of host
 /// streams counts as the path does.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_path_changed(pointer: *mut MTEngine, cellular: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -876,6 +890,9 @@ pub unsafe extern "C" fn mt_engine_path_changed(pointer: *mut MTEngine, cellular
 
 /// The network the device is on now: an opaque key (a salted hash of what identifies the network),
 /// empty when unknown. What sessions learn about TCP and HTTP is remembered per key.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_set_network(pointer: *mut MTEngine, key: MTBytes) {
     // SAFETY: the header's rules for the engine pointer.
@@ -886,6 +903,9 @@ pub unsafe extern "C" fn mt_engine_set_network(pointer: *mut MTEngine, key: MTBy
 }
 
 /// The route memory an earlier run reported with `MTEventKindRouteMemoryChanged`.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_set_route_memory(pointer: *mut MTEngine, memory: MTBytes) {
     // SAFETY: the header's rules for the engine pointer.
@@ -954,6 +974,9 @@ impl StreamHost for FfiStreamHost {
 /// The host that opens streams for the engine (Telegram Web's HTTPS endpoint over the platform's TLS);
 /// NULL removes it. The callbacks get the context given to mt_engine_create and may call back into
 /// the engine.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_set_stream_host(pointer: *mut MTEngine, host: *const MTStreamHost) {
     // SAFETY: the header's rules for the engine pointer.
@@ -967,6 +990,8 @@ pub unsafe extern "C" fn mt_engine_set_stream_host(pointer: *mut MTEngine, host:
     wrapper.engine.set_stream_host(host);
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_stream_opened(pointer: *mut MTEngine, stream: u64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -976,6 +1001,9 @@ pub unsafe extern "C" fn mt_stream_opened(pointer: *mut MTEngine, stream: u64) {
 }
 
 /// 1 while the host may go on receiving; 0 when it should wait for the resume callback.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_stream_received(pointer: *mut MTEngine, stream: u64, bytes: MTBytes) -> u8 {
     // SAFETY: the header's rules for the engine pointer.
@@ -987,6 +1015,8 @@ pub unsafe extern "C" fn mt_stream_received(pointer: *mut MTEngine, stream: u64,
     u8::from(engine.stream_received(StreamId(stream), data))
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_stream_sent(pointer: *mut MTEngine, stream: u64, count: usize) {
     // SAFETY: the header's rules for the engine pointer.
@@ -996,6 +1026,9 @@ pub unsafe extern "C" fn mt_stream_sent(pointer: *mut MTEngine, stream: u64, cou
 }
 
 /// The stream ended: `error` empty for a clean end.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_stream_closed(pointer: *mut MTEngine, stream: u64, error: MTString) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1008,6 +1041,9 @@ pub unsafe extern "C" fn mt_stream_closed(pointer: *mut MTEngine, stream: u64, e
 
 /// Telegram Web's endpoints for the session (NULL: none): WebSocket and HTTPS on one front. They are
 /// used only while a stream host is set and no proxy is.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_web_endpoint(
     pointer: *mut MTEngine,
@@ -1036,6 +1072,9 @@ pub unsafe extern "C" fn mt_session_set_web_endpoint(
 
 /// Telegram Web's own endpoints for the session's datacenter (`*.web.telegram.org`, `/apiws` and
 /// `/apiw1`, or `/apiws_test` and `/apiw_test1` for the test servers).
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_use_telegram_web(pointer: *mut MTEngine, session: u64, test: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1044,6 +1083,8 @@ pub unsafe extern "C" fn mt_session_use_telegram_web(pointer: *mut MTEngine, ses
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_engine_reset_connections(pointer: *mut MTEngine) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1052,6 +1093,8 @@ pub unsafe extern "C" fn mt_engine_reset_connections(pointer: *mut MTEngine) {
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_create(pointer: *mut MTEngine, setup: *const MTSessionSetup) -> u64 {
     // SAFETY: the header's rules for the engine pointer.
@@ -1123,6 +1166,8 @@ pub unsafe extern "C" fn mt_session_create(pointer: *mut MTEngine, setup: *const
     engine.create_session(config).0
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_destroy(pointer: *mut MTEngine, session: u64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1131,6 +1176,8 @@ pub unsafe extern "C" fn mt_session_destroy(pointer: *mut MTEngine, session: u64
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_send(pointer: *mut MTEngine, session: u64, value: *const MTRequest) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1142,6 +1189,8 @@ pub unsafe extern "C" fn mt_session_send(pointer: *mut MTEngine, session: u64, v
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_cancel(pointer: *mut MTEngine, session: u64, id: u64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1150,6 +1199,8 @@ pub unsafe extern "C" fn mt_session_cancel(pointer: *mut MTEngine, session: u64,
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_paused(pointer: *mut MTEngine, session: u64, paused: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1159,6 +1210,9 @@ pub unsafe extern "C" fn mt_session_set_paused(pointer: *mut MTEngine, session: 
 }
 
 /// The launch gate (launch sync time, Part 3): the session awaits a lead (a request flagged `MTRequestFlagLead`).
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_await_lead(pointer: *mut MTEngine, session: u64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1167,6 +1221,8 @@ pub unsafe extern "C" fn mt_session_await_lead(pointer: *mut MTEngine, session: 
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_online(pointer: *mut MTEngine, session: u64, online: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1175,6 +1231,8 @@ pub unsafe extern "C" fn mt_session_set_online(pointer: *mut MTEngine, session: 
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_auth_key(
     pointer: *mut MTEngine,
@@ -1203,6 +1261,8 @@ pub unsafe extern "C" fn mt_session_set_auth_key(
     engine.set_auth_key(SessionHandle(session), material);
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_addresses(
     pointer: *mut MTEngine,
@@ -1217,6 +1277,8 @@ pub unsafe extern "C" fn mt_session_set_addresses(
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_obfuscation_dc_id(pointer: *mut MTEngine, session: u64, dc_id: i16) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1225,6 +1287,8 @@ pub unsafe extern "C" fn mt_session_set_obfuscation_dc_id(pointer: *mut MTEngine
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_proxy(pointer: *mut MTEngine, session: u64, value: *const MTProxy) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1241,6 +1305,9 @@ pub unsafe extern "C" fn mt_session_set_proxy(pointer: *mut MTEngine, session: u
 /// which becomes the permanent key, before anything else goes out. Without `make_permanent_key` a
 /// session with no key asks the host for the permanent key instead of making one. `temporary_key`, when
 /// not null, is a key already bound to the permanent key that the session starts under.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_enable_pfs(
     pointer: *mut MTEngine,
@@ -1267,6 +1334,9 @@ pub unsafe extern "C" fn mt_session_enable_pfs(
 
 /// With PFS on: a bound temporary key with less than `min_remaining_seconds` left is replaced now (ABI 6).
 /// Requests the server may have fail as TEMP_KEY_ROTATED. Nothing while binding, destroying or switching to PFS.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_renew_temporary_key(
     pointer: *mut MTEngine,
@@ -1281,6 +1351,9 @@ pub unsafe extern "C" fn mt_session_renew_temporary_key(
 
 /// A temporary key bound to the session's permanent key elsewhere: taken instead of making one when
 /// the session needs a new key.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_offer_temporary_key(
     pointer: *mut MTEngine,
@@ -1298,6 +1371,9 @@ pub unsafe extern "C" fn mt_session_offer_temporary_key(
 }
 
 /// Whether a PFS session without a permanent key may make one itself (1) or waits for the host's (0).
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_allow_permanent_key(pointer: *mut MTEngine, session: u64, allowed: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1331,6 +1407,9 @@ unsafe fn optional_temporary_key(pointer: *const MTTemporaryKey) -> Option<Bound
 }
 
 /// `transport`: 0 TCP, 1 HTTP, 2 TCP falling back to HTTP. `http_port` 0 keeps each address's port.
+///
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_transport(pointer: *mut MTEngine, session: u64, transport: u8, http_port: u16) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1344,6 +1423,8 @@ pub unsafe extern "C" fn mt_session_set_transport(pointer: *mut MTEngine, sessio
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_update_environment(
     pointer: *mut MTEngine,
@@ -1364,6 +1445,8 @@ pub unsafe extern "C" fn mt_session_update_environment(
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_auth_token_ready(pointer: *mut MTEngine, session: u64, ready: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1372,6 +1455,8 @@ pub unsafe extern "C" fn mt_session_set_auth_token_ready(pointer: *mut MTEngine,
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_resolve_apns(
     pointer: *mut MTEngine,
@@ -1389,6 +1474,8 @@ pub unsafe extern "C" fn mt_session_resolve_apns(
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_resolve_recaptcha(pointer: *mut MTEngine, session: u64, id: u64, token: MTString) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1399,6 +1486,8 @@ pub unsafe extern "C" fn mt_session_resolve_recaptcha(pointer: *mut MTEngine, se
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_fail_request(
     pointer: *mut MTEngine,
@@ -1414,6 +1503,8 @@ pub unsafe extern "C" fn mt_session_fail_request(
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_decide_retry(pointer: *mut MTEngine, session: u64, id: u64, retry: u8) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1422,6 +1513,8 @@ pub unsafe extern "C" fn mt_session_decide_retry(pointer: *mut MTEngine, session
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_invalidate_initialization(pointer: *mut MTEngine, session: u64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1430,6 +1523,8 @@ pub unsafe extern "C" fn mt_session_invalidate_initialization(pointer: *mut MTEn
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_set_time_difference(pointer: *mut MTEngine, session: u64, difference: f64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1438,6 +1533,8 @@ pub unsafe extern "C" fn mt_session_set_time_difference(pointer: *mut MTEngine, 
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_destroy_auth_key(pointer: *mut MTEngine, session: u64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1446,6 +1543,8 @@ pub unsafe extern "C" fn mt_session_destroy_auth_key(pointer: *mut MTEngine, ses
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_session_drain(pointer: *mut MTEngine, session: u64, deadline: f64) {
     // SAFETY: the header's rules for the engine pointer.
@@ -1454,18 +1553,24 @@ pub unsafe extern "C" fn mt_session_drain(pointer: *mut MTEngine, session: u64, 
     }
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_buffer_data(buffer: *const MTBuffer) -> *const u8 {
     // SAFETY: the header's rules for a buffer pointer.
     unsafe { buffer.as_ref() }.map_or(std::ptr::null(), |buffer| buffer.data.as_ptr())
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_buffer_length(buffer: *const MTBuffer) -> usize {
     // SAFETY: the header's rules for a buffer pointer.
     unsafe { buffer.as_ref() }.map_or(0, |buffer| buffer.data.len())
 }
 
+/// # Safety
+/// The pointer rules of this module's `# Safety`, for every pointer argument.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mt_buffer_free(buffer: *mut MTBuffer) {
     if !buffer.is_null() {

@@ -951,7 +951,9 @@ fn verified_race_leaves_an_address_that_accepts_but_never_answers() {
 
 #[allow(unsafe_code)]
 fn process_cpu_seconds() -> f64 {
+    // SAFETY: a C struct of integers: all zeroes is a value of it
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a live rusage to fill
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let user = usage.ru_utime.tv_sec as f64 + usage.ru_utime.tv_usec as f64 * 1e-6;
     let system = usage.ru_stime.tv_sec as f64 + usage.ru_stime.tv_usec as f64 * 1e-6;

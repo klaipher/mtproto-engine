@@ -54,13 +54,16 @@ impl Collector {
 
 /// A listener whose accept queue is full: SYNs to it are dropped, as on a route that goes nowhere.
 fn blackhole(port: u16) -> (i32, Vec<TcpStream>) {
+    // SAFETY: takes plain numbers only.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     assert!(fd >= 0);
+    // SAFETY: a C struct of integers: all zeroes is a value of it
     let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     address.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
     address.sin_family = libc::AF_INET as u8;
     address.sin_port = port.to_be();
     address.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+    // SAFETY: `address` is a live sockaddr_in, passed with its own size.
     let bound = unsafe {
         libc::bind(
             fd,
@@ -69,6 +72,7 @@ fn blackhole(port: u16) -> (i32, Vec<TcpStream>) {
         )
     };
     assert_eq!(bound, 0, "bind 127.0.0.1:{port}");
+    // SAFETY: takes plain numbers only.
     assert_eq!(unsafe { libc::listen(fd, 1) }, 0);
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut filled = Vec::new();
