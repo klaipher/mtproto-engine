@@ -562,6 +562,7 @@ pub(crate) fn kernel_send_queue(socket: &mio::net::TcpStream) -> Option<usize> {
     use std::os::fd::AsRawFd;
     let mut value: libc::c_int = 0;
     let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: an open socket, and `value` and `length` describe the `c_int` the option writes.
     let result = unsafe {
         libc::getsockopt(
             socket.as_raw_fd(),

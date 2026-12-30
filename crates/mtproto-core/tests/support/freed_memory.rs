@@ -201,5 +201,7 @@ pub fn free_unwiped_copy<T>(value: &T) {
         core::ptr::copy_nonoverlapping(value as *const T as *const u8, copy.as_mut_ptr(), size);
         copy.set_len(size);
     }
+    // Without this an optimised build may drop the allocation altogether, and nothing is freed to look at.
+    core::hint::black_box(&copy);
     drop(copy);
 }

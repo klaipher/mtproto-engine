@@ -134,3 +134,10 @@ required-features = ["seeds"]
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "keys_and_links"
+path = "fuzz_targets/keys_and_links.rs"
+test = false
+doc = false
+bench = false

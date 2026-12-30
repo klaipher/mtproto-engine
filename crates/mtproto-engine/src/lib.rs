@@ -1,4 +1,7 @@
 #![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
+// No `unwrap` or `panic!` outside tests; `expect` is left for lengths the lines before have checked.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
 
 #[cfg(feature = "bench-stats")]
 mod bench_stats;
@@ -395,6 +398,8 @@ impl Engine {
                 let _ = thread.join();
             }
         }
+        // Called from a worker's own callback, that worker goes on after this returns; the host may be gone then.
+        self.inner.streams.shut_down();
     }
 }
 

@@ -2,9 +2,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mtproto_core::session::Now;
 
+// Not `Instant`: it does not count the time Apple's devices sleep, CLOCK_MONOTONIC does.
 #[allow(unsafe_code)]
 pub fn monotonic_seconds() -> f64 {
     let mut spec = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `spec` is a `timespec` the call writes.
     let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut spec) };
     if result != 0 {
         return std::time::Instant::now().elapsed().as_secs_f64();

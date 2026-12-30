@@ -38,6 +38,7 @@ cargo +nightly fuzz run -O --debug-assertions -s none route_memory fuzz/regressi
 | `fake_tls` | `client_hello`, `verify_server_hello`, `TlsRecordReader` | every hello proves the secret; a valid server hello verifies under any split |
 | `handshake` | the DH exchange in three stages: fuzzed `res_pq`; fuzzed plaintext of `server_DH_inner_data` sealed with the real temporary key; fuzzed `dh_gen_*` hashed with the real auth key | the client's answers decrypt and hash correctly; no bad answer moves the exchange on; the agreed key and salt are the server's |
 | `route_memory` | `RouteHints::load` / `export` and the per-network state machine | export → load → export is stable; at most `NETWORKS_REMEMBERED` networks |
+| `keys_and_links` | `ProxySecret::from_link` / `from_binary`, `RsaPublicKey::from_pem` | an accepted secret names a domain exactly when it emulates TLS; an accepted key has a 2048-bit modulus |
 | `socks5` | `Socks5Handshake` | the connect request matches the target; `NeedMore` consumes nothing |
 | `salts` | `SaltState` with non-finite and inverted times, `future_salts` | `all()` is sorted; `next_change_time` is after now; an invalid salt always asks for future salts |
 | `message` | `decrypt_message` (2.0 and 1.0), `decode_plain_message` | unsealed or tampered packets never decrypt; own packets round trip |

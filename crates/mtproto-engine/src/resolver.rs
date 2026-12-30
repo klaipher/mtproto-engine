@@ -38,24 +38,34 @@ fn synthesize(address: SocketAddr) -> Vec<SocketAddr> {
     let Ok(host) = std::ffi::CString::new(address.ip().to_string()) else {
         return Vec::new();
     };
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_flags = AI_DEFAULT;
-    hints.ai_family = libc::AF_UNSPEC;
-    hints.ai_socktype = libc::SOCK_STREAM;
+    let hints = libc::addrinfo {
+        ai_flags: AI_DEFAULT,
+        ai_family: libc::AF_UNSPEC,
+        ai_socktype: libc::SOCK_STREAM,
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        ai_canonname: std::ptr::null_mut(),
+        ai_addr: std::ptr::null_mut(),
+        ai_next: std::ptr::null_mut(),
+    };
     let mut list: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated name, no service, initialized hints, and `list` for the result.
     if unsafe { libc::getaddrinfo(host.as_ptr(), std::ptr::null(), &hints, &mut list) } != 0 {
         return Vec::new();
     }
     let mut found = Vec::new();
     let mut cursor = list;
     while !cursor.is_null() {
+        // SAFETY: a non-null node of the list, which is freed only after the loop.
         let entry = unsafe { &*cursor };
         cursor = entry.ai_next;
         if entry.ai_family == libc::AF_INET6 && !entry.ai_addr.is_null() {
+            // SAFETY: non-null, and the family says it is a `sockaddr_in6`; it lives as long as the list.
             let socket = unsafe { &*(entry.ai_addr as *const libc::sockaddr_in6) };
             found.push(SocketAddr::new(IpAddr::from(socket.sin6_addr.s6_addr), address.port()));
         }
     }
+    // SAFETY: the list `getaddrinfo` allocated, freed once; no reference to it is left.
     unsafe { libc::freeaddrinfo(list) };
     found
 }

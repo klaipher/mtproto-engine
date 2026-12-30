@@ -3,35 +3,43 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Calls `visit` with every address of every interface, until it returns false. False when the system
 /// does not give the list.
-#[allow(unsafe_code)]
+#[allow(unsafe_code)] // getifaddrs: the standard library has no list of the interfaces.
 fn visit_addresses(mut visit: impl FnMut(&CStr, IpAddr) -> bool) -> bool {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is where the call stores the list it allocates.
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
         return false;
     }
     let mut cursor = list;
     while !cursor.is_null() {
+        // SAFETY: a non-null node of the list, which is freed only after the loop.
         let entry = unsafe { &*cursor };
         cursor = entry.ifa_next;
         if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
             continue;
         }
+        // SAFETY: non-null (checked above); the system's address lives as long as the list.
         let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
         let address = match family {
             libc::AF_INET => {
+                // SAFETY: the family says the address is a `sockaddr_in`.
                 let socket = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
                 IpAddr::V4(Ipv4Addr::from(u32::from_be(socket.sin_addr.s_addr)))
             }
             libc::AF_INET6 => {
+                // SAFETY: the family says the address is a `sockaddr_in6`.
                 let socket = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in6) };
                 IpAddr::V6(Ipv6Addr::from(socket.sin6_addr.s6_addr))
             }
             _ => continue,
         };
-        if !visit(unsafe { CStr::from_ptr(entry.ifa_name) }, address) {
+        // SAFETY: non-null (checked above), a NUL-terminated name that lives as long as the list.
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) };
+        if !visit(name, address) {
             break;
         }
     }
+    // SAFETY: the list `getifaddrs` allocated, freed once; no reference to it is left.
     unsafe { libc::freeifaddrs(list) };
     true
 }

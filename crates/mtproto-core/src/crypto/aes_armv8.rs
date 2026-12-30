@@ -33,8 +33,8 @@
 //! FIPS-197 reference for 28,000 keys, and the IGE tests in `aes_ige`.
 
 use core::arch::aarch64::{
-    uint8x16_t, vaesimcq_u8, vdupq_laneq_u32, vdupq_n_u8, vdupq_n_u32, veorq_u8, vextq_u8, vld1q_u8, vqtbl1q_u8,
-    vreinterpretq_u8_u32, vreinterpretq_u32_u8, vst1q_u8,
+    uint8x16_t, vaesimcq_u8, vdupq_laneq_u32, vdupq_n_u8, vdupq_n_u32, veorq_u8, vextq_u8, vqtbl1q_u8,
+    vreinterpretq_p128_u8, vreinterpretq_u8_p128, vreinterpretq_u8_u32, vreinterpretq_u32_u8,
 };
 use core::arch::asm;
 use zeroize::Zeroize;
@@ -58,18 +58,27 @@ pub(super) fn available() -> bool {
     cfg!(target_feature = "aes") || std::arch::is_aarch64_feature_detected!("aes")
 }
 
+// Loads and stores through `u128`: no pointer intrinsic, and the same single LDR and STR of a vector
+// register once inlined (little-endian only, as this module is).
+
 #[inline]
 #[target_feature(enable = "aes")]
 fn load(bytes: &[u8; 16]) -> uint8x16_t {
-    // SAFETY: `bytes` is 16 readable bytes.
-    unsafe { vld1q_u8(bytes.as_ptr()) }
+    vreinterpretq_u8_p128(u128::from_le_bytes(*bytes))
 }
 
 #[inline]
 #[target_feature(enable = "aes")]
 fn store(bytes: &mut [u8; 16], value: uint8x16_t) {
-    // SAFETY: `bytes` is 16 writable bytes.
-    unsafe { vst1q_u8(bytes.as_mut_ptr(), value) }
+    *bytes = vreinterpretq_p128_u8(value).to_le_bytes();
+}
+
+/// The two chaining blocks of a 32-byte IGE IV: (c_prev, p_prev).
+#[inline]
+#[target_feature(enable = "aes")]
+fn load_pair(bytes: &[u8; 32]) -> (uint8x16_t, uint8x16_t) {
+    let (blocks, _) = bytes.as_chunks::<16>();
+    (load(&blocks[0]), load(&blocks[1]))
 }
 
 /// The running XOR of a round key's words: [w0, w0^w1, w0^w1^w2, w0^w1^w2^w3].
@@ -85,9 +94,8 @@ fn running_xor(words: uint8x16_t) -> uint8x16_t {
 #[inline]
 #[target_feature(enable = "aes")]
 fn encryption_keys(key: &[u8; 32]) -> RoundKeys {
-    // SAFETY: `key` is 32 readable bytes and `ROT_LAST_WORD` 16.
-    let (first, second, rot_last) =
-        unsafe { (vld1q_u8(key.as_ptr()), vld1q_u8(key.as_ptr().add(16)), vld1q_u8(ROT_LAST_WORD.as_ptr())) };
+    let (first, second) = load_pair(key);
+    let rot_last = load(&ROT_LAST_WORD);
     let zero = vdupq_n_u8(0);
     let mut keys = [first; ROUND_KEYS];
     keys[1] = second;
@@ -251,8 +259,7 @@ impl IgeDecryptor {
     #[inline]
     #[target_feature(enable = "aes")]
     fn create(key: &[u8; 32], iv: &[u8; 32]) -> Self {
-        // SAFETY: `iv` is 32 readable bytes.
-        let (c_prev, p_prev) = unsafe { (vld1q_u8(iv.as_ptr()), vld1q_u8(iv.as_ptr().add(16))) };
+        let (c_prev, p_prev) = load_pair(iv);
         Self { keys: decryption_keys(key), c_prev, p_prev }
     }
 
@@ -341,8 +348,7 @@ pub(super) fn ige_encrypt(key: &[u8; 32], iv: &[u8; 32], data: &mut [u8]) -> boo
 #[target_feature(enable = "aes")]
 fn encrypt_blocks_in_place(key: &[u8; 32], iv: &[u8; 32], blocks: &mut [[u8; 16]]) {
     let mut keys = encryption_keys(key);
-    // SAFETY: `iv` is 32 readable bytes.
-    let (mut c_prev, mut p_prev) = unsafe { (vld1q_u8(iv.as_ptr()), vld1q_u8(iv.as_ptr().add(16))) };
+    let (mut c_prev, mut p_prev) = load_pair(iv);
     for block in blocks {
         let p = load(block);
         let c = encrypt_block(&keys, p, c_prev, p_prev);
@@ -358,13 +364,19 @@ fn encrypt_blocks_in_place(key: &[u8; 32], iv: &[u8; 32], blocks: &mut [[u8; 16]
 type RoundKeyBytes = [[u8; 16]; ROUND_KEYS];
 
 #[cfg(test)]
+#[target_feature(enable = "aes")]
 fn to_bytes(keys: &RoundKeys) -> RoundKeyBytes {
     let mut out = [[0u8; 16]; ROUND_KEYS];
     for (bytes, key) in out.iter_mut().zip(keys) {
-        // SAFETY: `bytes` is 16 writable bytes.
-        unsafe { vst1q_u8(bytes.as_mut_ptr(), *key) };
+        store(bytes, *key);
     }
     out
+}
+
+#[cfg(test)]
+#[target_feature(enable = "aes")]
+fn round_key_bytes(key: &[u8; 32]) -> (RoundKeyBytes, RoundKeyBytes) {
+    (to_bytes(&encryption_keys(key)), to_bytes(&decryption_keys(key)))
 }
 
 /// The encryption and decryption round keys of `key` (the decryption keys in the order AESD takes
@@ -375,8 +387,7 @@ pub(super) fn round_keys(key: &[u8; 32]) -> Option<(RoundKeyBytes, RoundKeyBytes
         return None;
     }
     // SAFETY: the CPU has the AES instructions (just checked).
-    let (encryption, decryption) = unsafe { (encryption_keys(key), decryption_keys(key)) };
-    Some((to_bytes(&encryption), to_bytes(&decryption)))
+    Some(unsafe { round_key_bytes(key) })
 }
 
 #[cfg(test)]

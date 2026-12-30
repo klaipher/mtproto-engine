@@ -308,7 +308,7 @@ impl HttpResponseReader {
                                 .map_err(|_| HttpError::Chunk)?;
                         let limit = if self.discard_body { MAX_ERROR_BODY_LEN } else { self.max_body };
                         if self.received().saturating_add(size) > limit {
-                            return Err(HttpError::BodyTooLarge((self.received() + size) as u64));
+                            return Err(HttpError::BodyTooLarge(self.received().saturating_add(size) as u64));
                         }
                         if size == 0 {
                             self.trailer_bytes = 0;
@@ -648,6 +648,15 @@ mod tests {
         assert_eq!(ok.transport_error(), None);
         let proxy = HttpResponse { status: 502, keep_alive: false, body: Vec::new() };
         assert_eq!(proxy.transport_error(), Some(-502));
+    }
+
+    /// The largest chunk size eight digits can name, after some body: with a 32-bit `usize` (32-bit
+    /// Android) the sum in the error did not fit, a panic in a build with overflow checks.
+    #[test]
+    fn a_chunk_size_past_the_address_space_is_refused() {
+        let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\nffffffff\r\n";
+        let mut reader = HttpResponseReader::new();
+        assert!(matches!(read_all(&mut reader, bytes, bytes.len()), Err(HttpError::BodyTooLarge(_))));
     }
 
     #[test]

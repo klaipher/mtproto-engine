@@ -4,6 +4,7 @@ use zeroize::Zeroize;
 
 const PARALLEL_BLOCKS: usize = 8;
 const KEYSTREAM_LEN: usize = PARALLEL_BLOCKS * 16;
+type Block = GenericArray<u8, aes::cipher::consts::U16>;
 
 pub struct AesCtr {
     // CTR only ever runs the forward cipher: no decryption schedule (Aes256 built both).
@@ -24,32 +25,46 @@ impl AesCtr {
     }
 
     pub fn apply(&mut self, data: &mut [u8]) {
-        let mut position = 0;
-        while position < data.len() {
-            if self.offset == KEYSTREAM_LEN {
-                self.refill();
+        // What is left of the last keystream chunk first.
+        let kept = self.keystream.get(self.offset..).unwrap_or_default();
+        let head = kept.len().min(data.len());
+        let (first, rest) = data.split_at_mut(head);
+        xor(first, kept);
+        self.offset += head;
+        // Whole chunks: the keystream goes straight into the data, without a stop in `self.keystream`.
+        let (chunks, tail) = rest.as_chunks_mut::<KEYSTREAM_LEN>();
+        for chunk in chunks {
+            let blocks = self.next_blocks();
+            for (part, block) in chunk.as_chunks_mut::<16>().0.iter_mut().zip(&blocks) {
+                *part = (u128::from_ne_bytes(*part) ^ u128::from_ne_bytes((*block).into())).to_ne_bytes();
             }
-            let take = (KEYSTREAM_LEN - self.offset).min(data.len() - position);
-            let keystream = &self.keystream[self.offset..self.offset + take];
-            for (byte, key) in data[position..position + take].iter_mut().zip(keystream) {
-                *byte ^= key;
+        }
+        if !tail.is_empty() {
+            let blocks = self.next_blocks();
+            for (kept, block) in self.keystream.as_chunks_mut::<16>().0.iter_mut().zip(&blocks) {
+                *kept = (*block).into();
             }
-            self.offset += take;
-            position += take;
+            xor(tail, &self.keystream);
+            self.offset = tail.len();
         }
     }
 
-    fn refill(&mut self) {
-        let mut blocks = [GenericArray::default(); PARALLEL_BLOCKS];
+    /// The keystream of the next `PARALLEL_BLOCKS` counter values.
+    #[inline]
+    fn next_blocks(&mut self) -> [Block; PARALLEL_BLOCKS] {
+        let mut blocks = [Block::default(); PARALLEL_BLOCKS];
         for block in blocks.iter_mut() {
             block.copy_from_slice(&self.counter.to_be_bytes());
             self.counter = self.counter.wrapping_add(1);
         }
         self.cipher.encrypt_blocks(&mut blocks);
-        for (index, block) in blocks.iter().enumerate() {
-            self.keystream[index * 16..index * 16 + 16].copy_from_slice(block);
-        }
-        self.offset = 0;
+        blocks
+    }
+}
+
+fn xor(data: &mut [u8], keystream: &[u8]) {
+    for (byte, key) in data.iter_mut().zip(keystream) {
+        *byte ^= key;
     }
 }
 

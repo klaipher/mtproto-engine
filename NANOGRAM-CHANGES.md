@@ -287,5 +287,30 @@ bounds-checked `Span` calls instead of pointer and length pairs.
   `write_post_head` and `HttpConnectHandshake::new` build byte vectors.
 - Why: `encode_string` left the encoded credentials in an unwiped stack buffer, from where they reached freed heap memory.
 - Where: `crates/mtproto-core/src/transport/http.rs`.
-- Upstream: yes, the same code is there.
+- Upstream: yes.
 - Sync: run `cargo test --release -p mtproto-engine --test sota2rev_http_zeroize`; the debug build does not show the leak.
+
+### Unsafe code, overflow checks and lints in the shipped crates (2026-12-30)
+- What: one operation per `unsafe` block with its reason, unsafe lints denied; the C interface reads pointers through
+  one checked helper and `mt_engine_destroy` frees only after the workers stop; `overflow-checks` on for the three
+  crates in release; HTTP checks chunk sizes more strictly on 32-bit targets.
+- Why: memory safety and arithmetic of code that reads bytes from the network and from C callers.
+- Where: `crates/mtproto-ffi/src/lib.rs`, `crates/mtproto-core/src/{crypto/aes_armv8.rs,transport/http.rs}`,
+  `crates/mtproto-engine/src/{clock,connection,interface,resolver}.rs`, `Cargo.toml`, `BUILD`.
+- Upstream: partly.
+- Sync: keep the crate-root lint attributes; new upstream `unsafe` needs a SAFETY comment. Run `cargo clippy
+  --all-targets` and the tests of the three crates.
+
+### AES-CTR writes the keystream straight into the data (2026-12-30)
+- What: whole 128-byte chunks are XORed 16 bytes at a time without being kept first.
+- Why: every byte of an obfuscated connection passes here; 4% to 16% fewer instructions.
+- Where: `crates/mtproto-core/src/crypto/aes_ctr.rs`.
+- Upstream: yes (same output).
+- Sync: run `cargo test -p mtproto-core --lib aes_ctr`.
+
+### An engine destroyed from its own callback closes the host streams first (2026-12-30)
+- What: `Engine::shutdown` ends with `HostStreams::shut_down`: no new stream, and the host's `close` for every one open.
+- Why: no callback follows `mt_engine_destroy`.
+- Where: `crates/mtproto-engine/src/{lib,host_stream}.rs`, the rules in `crates/mtproto-ffi/include/mtproto_engine.h`.
+- Upstream: yes, the same code is there.
+- Sync: run `cargo test -p mtproto-ffi --test ffi_streams`.

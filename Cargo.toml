@@ -27,7 +27,7 @@ zeroize = "=1.9.0"
 thiserror = "=2.0.17"
 hex = "=0.4.3"
 proptest = "=1.11.0"
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 [profile.release]
 opt-level = 3
@@ -35,6 +35,16 @@ codegen-units = 1
 lto = "thin"
 panic = "abort"
 debug = false
+
+# Integer overflow stops the engine instead of wrapping, in the three crates the apps link (BUILD does the
+# same with -Coverflow-checks). The apps' own Cargo workspaces repeat this: a profile is not inherited
+# from a path dependency.
+[profile.release.package.mtproto-core]
+overflow-checks = true
+[profile.release.package.mtproto-engine]
+overflow-checks = true
+[profile.release.package.mtproto-ffi]
+overflow-checks = true
 
 [profile.fuzz]
 inherits = "release"

@@ -7,6 +7,23 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-30, r1230: Rust safety pass over the three shipped crates. No C ABI change.
+  - C interface: every `unsafe` block holds one operation and says why it is sound; all pointer and length reads go
+    through one helper that refuses null, empty, misaligned and over-long input; `mt_engine_destroy` frees the engine
+    only after its workers have stopped. The header states the thread, lifetime and pointer rules.
+  - An engine destroyed from one of its own callbacks lets the host close every open host stream before
+    `mt_engine_destroy` returns (`HostStreams::shut_down`). Test: `ffi_streams.rs`
+    `a_destroy_from_a_callback_lets_go_of_the_host_streams_before_it_returns`.
+  - `unsafe_op_in_unsafe_fn`, `clippy::undocumented_unsafe_blocks` and `clippy::multiple_unsafe_ops_per_block` are
+    denied; `unwrap` and `panic!` are denied outside tests; the test server forbids `unsafe`.
+  - HTTP: stricter check of chunk sizes on 32-bit targets (test).
+  - Release builds of the three crates check integer overflow (`Cargo.toml`, `BUILD`; an app that builds them in its
+    own workspace must set it there too). On M4 with Apple A12 tuning: between -1% and +0.7% instructions.
+  - AES-CTR XORs whole keystream chunks straight into the data: 4% to 16% fewer instructions, same output.
+  - AES ARMv8 loads and stores vectors without pointer intrinsics; same instruction counts.
+  - Tests of the C struct converters (run under Miri); the fuzz targets build again, with a new one for proxy links and
+    RSA keys. Test-only TLS dependencies updated for RustSec advisories.
+
 - 2026-12-29, r1230: the C header says how long each buffer is, and which pointers are not kept after the
   call (`counted_by`, `noescape`, for Clang only; nothing for other compilers). Swift 6.4 then offers bounds-checked
   `Span` calls. No code or ABI change.

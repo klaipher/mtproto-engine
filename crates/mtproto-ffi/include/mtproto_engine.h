@@ -28,6 +28,19 @@
 extern "C" {
 #endif
 
+/* Rules for every function here.
+   - Engine: NULL (the call does nothing and returns 0) or a pointer mt_engine_create returned that has not been
+     given to mt_engine_destroy. Any thread may use it, concurrently; mt_engine_destroy must not run while another
+     thread is inside a call with it or may still make one. A call from a callback that is running while another
+     thread destroys the engine is safe: the engine is freed after its threads stopped. A callback may destroy the
+     engine itself; it must not use it after that, and no other callback follows.
+   - Pointers in: a struct pointer is NULL or an initialized struct; a pointer with a length or count is NULL or
+     that many elements. NULL reads as empty. They are read during the call only.
+   - Callbacks run on the engine's threads, with the context given to mt_engine_create, which must stay valid
+     until mt_engine_destroy returns. What an event or a message points to lives only during the callback, except
+     the payload buffer, which the host owns and frees with mt_buffer_free. No C++ or Objective-C exception may
+     leave a callback. */
+
 typedef struct MTEngine MTEngine;
 typedef struct MTBuffer MTBuffer;
 typedef uint64_t MTSessionHandle;

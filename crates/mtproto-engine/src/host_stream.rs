@@ -198,6 +198,16 @@ impl HostStreams {
             slot.host.close(stream);
         }
     }
+
+    /// No stream is opened from now on, and the host lets go of every one still open; their pipes, closed
+    /// later, find nothing left to tell it.
+    pub(crate) fn shut_down(&self) {
+        self.set_host(None);
+        let open = self.slots.lock().map(|mut slots| std::mem::take(&mut *slots)).unwrap_or_default();
+        for (stream, slot) in open {
+            slot.host.close(stream);
+        }
+    }
 }
 
 /// The engine's end of a host stream, read and written like a non-blocking socket.

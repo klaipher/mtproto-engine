@@ -14,7 +14,12 @@ load("@rules_rust//rust:defs.bzl", "rust_library")
 # measurements. No -Clto here: rules_rust adds it to the archive in release.
 #
 # -Cpanic=abort: a panic cannot unwind across `extern "C"` anyway.
+#
+# -Coverflow-checks: the engine reads bytes of servers, proxies and the open network; an integer that
+# would wrap stops the app instead of becoming a wrong length. Cost on an Apple M4 with this code
+# generation: at most 0.7% more instructions (decrypt_message, 512 KB), 0.1% on a 1 GB download.
 _ENGINE_RUSTC_FLAGS = [
+    "-Coverflow-checks=on",
     "-Copt-level=3",
     "-Ccodegen-units=1",
     "-Cpanic=abort",

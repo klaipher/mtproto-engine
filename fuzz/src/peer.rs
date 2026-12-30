@@ -174,6 +174,7 @@ impl Client for RpcClient {
             expected_response_size: if bits & 64 != 0 { 1 << 20 } else { 0 },
             without_updates: bits & 128 != 0,
             delegate_retry_decisions: bits & 256 != 0,
+            lead: bits & 1024 != 0,
         };
         let invoke_after = (bits & 512 != 0 && id > 1).then(|| RequestId(1 + cursor.below(id as usize - 1) as u64));
         RpcClient::send(self, RpcRequest { id: RequestId(id), body, flags, invoke_after }, now);

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects, clippy::indexing_slicing))]
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServerSalt {
     pub salt: i64,

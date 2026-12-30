@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use mtproto_engine::mtproto_core::auth_key::AuthKey;
 use mtproto_engine::{StreamId, StreamTarget};
 use mtproto_engine_ffi::*;
 use mtproto_testserver::*;
@@ -13,10 +14,24 @@ mod stream_host;
 
 use stream_host::{StreamSink, TestStreamHost};
 
+#[derive(Default)]
 struct Context {
     host: Arc<TestStreamHost>,
     completed: Mutex<Vec<u64>>,
     condvar: Condvar,
+    /// Destroys this engine from the callback of the first answer.
+    destroy_on_completion: Option<Arc<FfiSink>>,
+    destroyed: AtomicBool,
+    open_after_destroy: AtomicUsize,
+    calls_after_destroy: AtomicUsize,
+}
+
+impl Context {
+    fn note_host_call(&self) {
+        if self.destroyed.load(Ordering::SeqCst) {
+            self.calls_after_destroy.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 unsafe extern "C" fn on_event(context: *mut c_void, _session: u64, event: *const MTEvent) {
@@ -26,6 +41,14 @@ unsafe extern "C" fn on_event(context: *mut c_void, _session: u64, event: *const
         unsafe { mt_buffer_free(event.payload) };
     }
     if event.kind == 1 {
+        if let Some(sink) = &context.destroy_on_completion {
+            let engine = std::mem::replace(&mut *sink.0.write().unwrap(), 0);
+            if engine != 0 {
+                unsafe { mt_engine_destroy(engine as *mut MTEngine) };
+                context.open_after_destroy.store(context.host.open_streams(), Ordering::SeqCst);
+                context.destroyed.store(true, Ordering::SeqCst);
+            }
+        }
         context.completed.lock().unwrap().push(event.request_id);
         context.condvar.notify_all();
     }
@@ -40,6 +63,7 @@ fn text(value: MTString) -> String {
 
 unsafe extern "C" fn open(context: *mut c_void, stream: u64, target: *const MTStreamTarget) {
     let context = unsafe { &*(context as *const Context) };
+    context.note_host_call();
     let target = unsafe { &*target };
     let alpn = text(target.alpn);
     let target = StreamTarget {
@@ -54,47 +78,55 @@ unsafe extern "C" fn open(context: *mut c_void, stream: u64, target: *const MTSt
 
 unsafe extern "C" fn write(context: *mut c_void, stream: u64, bytes: MTBytes) {
     let context = unsafe { &*(context as *const Context) };
+    context.note_host_call();
     let data = unsafe { std::slice::from_raw_parts(bytes.data, bytes.length) };
     mtproto_engine::StreamHost::write(context.host.as_ref(), StreamId(stream), data);
 }
 
 unsafe extern "C" fn close(context: *mut c_void, stream: u64) {
     let context = unsafe { &*(context as *const Context) };
+    context.note_host_call();
     mtproto_engine::StreamHost::close(context.host.as_ref(), StreamId(stream));
 }
 
 unsafe extern "C" fn resume(context: *mut c_void, stream: u64) {
     let context = unsafe { &*(context as *const Context) };
+    context.note_host_call();
     mtproto_engine::StreamHost::resume(context.host.as_ref(), StreamId(stream));
 }
 
-struct FfiSink(usize);
+/// The engine the host's threads report to; 0 once it is destroyed.
+struct FfiSink(RwLock<usize>);
 
 impl FfiSink {
-    fn engine(&self) -> *mut MTEngine {
-        self.0 as *mut MTEngine
+    fn new(engine: *mut MTEngine) -> Arc<Self> {
+        Arc::new(Self(RwLock::new(engine as usize)))
+    }
+
+    /// NULL (the call does nothing) once the engine is destroyed, which waits for `report`.
+    fn with<R>(&self, report: impl FnOnce(*mut MTEngine) -> R) -> R {
+        let engine = self.0.read().unwrap();
+        report(*engine as *mut MTEngine)
     }
 }
 
 impl StreamSink for FfiSink {
     fn opened(&self, stream: StreamId) {
-        unsafe { mt_stream_opened(self.engine(), stream.0) };
+        self.with(|engine| unsafe { mt_stream_opened(engine, stream.0) });
     }
 
     fn received(&self, stream: StreamId, bytes: &[u8]) -> bool {
-        let accepted = unsafe {
-            mt_stream_received(self.engine(), stream.0, MTBytes { data: bytes.as_ptr(), length: bytes.len() })
-        };
-        accepted != 0
+        let bytes = MTBytes { data: bytes.as_ptr(), length: bytes.len() };
+        self.with(|engine| unsafe { mt_stream_received(engine, stream.0, bytes) }) != 0
     }
 
     fn sent(&self, stream: StreamId, count: usize) {
-        unsafe { mt_stream_sent(self.engine(), stream.0, count) };
+        self.with(|engine| unsafe { mt_stream_sent(engine, stream.0, count) });
     }
 
     fn closed(&self, stream: StreamId, error: Option<String>) {
         let error = error.unwrap_or_default();
-        unsafe { mt_stream_closed(self.engine(), stream.0, MTString { data: error.as_ptr(), length: error.len() }) };
+        self.with(|engine| unsafe { mt_stream_closed(engine, stream.0, string(&error)) });
     }
 }
 
@@ -118,23 +150,8 @@ fn blackhole() -> SocketAddr {
     address
 }
 
-#[test]
-fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() {
-    let key = random_key(9201);
-    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
-    let front = WebFront::start(server.address);
-    let dead = blackhole();
-    let context: &'static Context = Box::leak(Box::new(Context {
-        host: Arc::new(TestStreamHost::default()),
-        completed: Mutex::new(Vec::new()),
-        condvar: Condvar::new(),
-    }));
-    let engine = unsafe { mt_engine_create(1, context as *const Context as *mut c_void, Some(on_event), None) };
-    assert!(!engine.is_null());
-    context.host.attach_sink(Arc::new(FfiSink(engine as usize)));
-    let callbacks = MTStreamHost { open: Some(open), write: Some(write), close: Some(close), resume: Some(resume) };
-    unsafe { mt_engine_set_stream_host(engine, &callbacks) };
-
+/// A session whose own address is dead and whose web endpoint is `front`: it answers over a host stream.
+fn start_session(engine: *mut MTEngine, key: &AuthKey, dead: SocketAddr, front: &WebFront) -> u64 {
     let host = dead.ip().to_string();
     let address = MTAddress { host: string(&host), port: dead.port(), secret: bytes(&[]) };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -184,6 +201,10 @@ fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() 
         ws_path: string("/apiws"),
     };
     unsafe { mt_session_set_web_endpoint(engine, session, &endpoint) };
+    session
+}
+
+fn send_calls(engine: *mut MTEngine, session: u64) -> Vec<u64> {
     let mut ids = Vec::new();
     for tag in 1..=4u32 {
         let id = unsafe { mt_engine_next_request_id(engine) };
@@ -192,13 +213,34 @@ fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() 
         unsafe { mt_session_send(engine, session, &request) };
         ids.push(id);
     }
+    ids
+}
+
+fn wait_for(context: &Context, ids: &[u64], enough: usize) {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut completed = context.completed.lock().unwrap();
-    while completed.len() < ids.len() && Instant::now() < deadline {
+    while completed.len() < enough && Instant::now() < deadline {
         completed = context.condvar.wait_timeout(completed, Duration::from_millis(100)).unwrap().0;
     }
-    assert!(ids.iter().all(|id| completed.contains(id)), "{completed:?}");
-    drop(completed);
+    assert!(ids.iter().filter(|id| completed.contains(id)).count() >= enough, "{completed:?}");
+}
+
+#[test]
+fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() {
+    let key = random_key(9201);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let front = WebFront::start(server.address);
+    let dead = blackhole();
+    let context: &'static Context = Box::leak(Box::default());
+    let engine = unsafe { mt_engine_create(1, context as *const Context as *mut c_void, Some(on_event), None) };
+    assert!(!engine.is_null());
+    context.host.attach_sink(FfiSink::new(engine));
+    let callbacks = MTStreamHost { open: Some(open), write: Some(write), close: Some(close), resume: Some(resume) };
+    unsafe { mt_engine_set_stream_host(engine, &callbacks) };
+
+    let session = start_session(engine, &key, dead, &front);
+    let ids = send_calls(engine, session);
+    wait_for(context, &ids, ids.len());
     let stats = front.stats();
     assert!(stats.websockets >= 1 && stats.violations == 0, "{stats:?}");
     assert!(
@@ -220,4 +262,34 @@ fn the_c_abi_carries_the_stream_over_a_host_stream_to_telegram_webs_websocket() 
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(context.host.open_streams(), 0, "streams are let go after the engine is destroyed too");
     assert!(context.host.closed_by_engine.load(Ordering::Relaxed) > 0);
+}
+
+/// The thread running the callback goes on after the destroy returned, when the context may be gone: it must
+/// not call the host any more, not even to let go of a stream.
+#[test]
+fn a_destroy_from_a_callback_lets_go_of_the_host_streams_before_it_returns() {
+    let key = random_key(9202);
+    let server = TestServer::start(vec![key.clone()], ServerOptions::default());
+    let front = WebFront::start(server.address);
+    let dead = blackhole();
+    let sink = FfiSink::new(std::ptr::null_mut());
+    let context: &'static Context =
+        Box::leak(Box::new(Context { destroy_on_completion: Some(sink.clone()), ..Context::default() }));
+    let engine = unsafe { mt_engine_create(1, context as *const Context as *mut c_void, Some(on_event), None) };
+    assert!(!engine.is_null());
+    context.host.attach_sink(sink.clone());
+    let callbacks = MTStreamHost { open: Some(open), write: Some(write), close: Some(close), resume: Some(resume) };
+    unsafe { mt_engine_set_stream_host(engine, &callbacks) };
+    let session = start_session(engine, &key, dead, &front);
+    // The callback destroys the engine only after every call here was made.
+    let mut held = sink.0.write().unwrap();
+    let ids = send_calls(engine, session);
+    *held = engine as usize;
+    drop(held);
+    wait_for(context, &ids, 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(context.destroyed.load(Ordering::SeqCst));
+    assert!(context.host.closed_by_engine.load(Ordering::Relaxed) > 0);
+    assert_eq!(context.open_after_destroy.load(Ordering::SeqCst), 0, "every stream was let go");
+    assert_eq!(context.calls_after_destroy.load(Ordering::SeqCst), 0, "the context was used after the destroy");
 }
