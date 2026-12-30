@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 const FACTOR_STEP_BUDGET: u64 = 1 << 24;
 
 pub fn factorize_pq(pq: u64) -> Option<(u64, u64)> {

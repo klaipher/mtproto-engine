@@ -13,6 +13,8 @@
 //! request left is released, as possibly run if it ever went out, and the session closes
 //! (`EngineEvent::Closed`). It closes as soon as nothing is left.
 
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use mio::Registry;

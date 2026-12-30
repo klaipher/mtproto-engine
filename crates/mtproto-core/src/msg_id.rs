@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[derive(Debug, Clone, Default)]
 pub struct MsgIdGenerator {
     last: i64,

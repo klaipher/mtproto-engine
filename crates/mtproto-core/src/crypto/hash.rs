@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 

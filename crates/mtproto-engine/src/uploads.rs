@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mtproto_core::session::{FRESH_ALLOWANCE_MAX, TRANSMIT_GRACE_RATE_INITIAL};

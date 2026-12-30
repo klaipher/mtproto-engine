@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod buffer;
 mod codec;
 mod http;

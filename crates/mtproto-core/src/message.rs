@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::auth_key::AuthKey;
 use crate::crypto::{
     AesIgeDecryptor, SecureRandom, Sha256Hasher, Side, aes_ige_decrypt, aes_ige_encrypt, message_key_v1,

@@ -7,6 +7,8 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-30: `unsafe_code` is forbidden in every module that has none. `flate2` 1.2.0 and `crc32fast` 1.5.6
+  (`Cargo.lock`, `Cargo.Bazel.lock`, `fuzz/Cargo.lock`).
 - 2026-12-30, r1230: Rust safety pass over the three shipped crates. No C ABI change.
   - C interface: every `unsafe` block holds one operation and says why it is sound; all pointer and length reads go
     through one helper that refuses null, empty, misaligned and over-long input; `mt_engine_destroy` frees the engine

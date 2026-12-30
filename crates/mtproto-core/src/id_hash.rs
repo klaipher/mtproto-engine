@@ -5,6 +5,8 @@
 //! flight: `RandomState::hash_one<RequestId>`, `DefaultHasher::write_u64`, `hash_one<QueryId>`).
 //! Maps whose keys come from the server (answers it announces) keep the default hasher.
 
+#![forbid(unsafe_code)]
+
 use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::{HashMap, HashSet};
 

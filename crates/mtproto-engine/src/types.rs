@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use mtproto_core::auth_key::AuthKey;
 use mtproto_core::crypto::RsaPublicKey;
 use mtproto_core::rpc::{ApiEnvironment, RequestId, RpcEvent, SessionRole};

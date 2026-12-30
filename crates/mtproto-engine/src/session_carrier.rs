@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use mio::Registry;
 use mtproto_core::crypto::OsRandom;
 use mtproto_core::session::Now;

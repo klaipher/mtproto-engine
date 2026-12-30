@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #![cfg_attr(not(test), deny(clippy::arithmetic_side_effects, clippy::indexing_slicing))]
 
 use std::sync::Arc;

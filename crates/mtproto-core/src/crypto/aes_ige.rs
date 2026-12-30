@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use aes::{Aes256, Aes256Dec, Aes256Enc};
 use zeroize::Zeroize;

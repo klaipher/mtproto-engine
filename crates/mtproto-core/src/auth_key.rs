@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use zeroize::Zeroize;
 
 use crate::crypto::{auth_key_aux_hash, auth_key_id};

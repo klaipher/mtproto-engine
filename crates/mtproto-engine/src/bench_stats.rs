@@ -3,6 +3,8 @@
 //! their TCP connections. An idle thread's wake-ups are the energy proxy the bench reports; the
 //! counters are relaxed atomics touched once per poll return and once per packet.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use num_bigint::BigUint;
 use num_integer::Integer;
 use num_traits::{One, Zero};

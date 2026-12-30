@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use zeroize::Zeroize;
 
 pub trait SecureRandom {

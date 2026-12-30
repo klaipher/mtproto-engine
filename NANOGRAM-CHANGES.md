@@ -314,3 +314,8 @@ bounds-checked `Span` calls instead of pointer and length pairs.
 - Where: `crates/mtproto-engine/src/{lib,host_stream}.rs`, the rules in `crates/mtproto-ffi/include/mtproto_engine.h`.
 - Upstream: yes, the same code is there.
 - Sync: run `cargo test -p mtproto-ffi --test ffi_streams`.
+
+### `forbid(unsafe_code)` per module, newer compression crates (2026-12-30)
+- What: every module without unsafe code forbids it; `flate2` 1.2.0, `crc32fast` 1.5.6.
+- Where: module headers of `crates/{mtproto-core,mtproto-engine}/src/`, the lock files.
+- Upstream: yes, as is. Sync: a new upstream module without unsafe code gets the attribute.

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use base64::Engine;
 use num_bigint::BigUint;
 use zeroize::Zeroize;

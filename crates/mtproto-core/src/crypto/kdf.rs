@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use zeroize::Zeroize;
 
 use super::hash::{sha1, sha1_parts, sha256_parts};
