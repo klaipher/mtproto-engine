@@ -7,6 +7,8 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-30: unsafe code is linted in every target, tests included: one operation per block, each with a SAFETY note
+  (aabddfc). The `noescape` marks of the C header take effect for Swift (ac14103). No code or ABI change.
 - 2026-12-30: `unsafe_code` is forbidden in every module that has none. `flate2` 1.2.0 and `crc32fast` 1.5.6
   (`Cargo.lock`, `Cargo.Bazel.lock`, `fuzz/Cargo.lock`).
 - 2026-12-30, r1230: Rust safety pass over the three shipped crates. No C ABI change.
