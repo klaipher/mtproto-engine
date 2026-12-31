@@ -7,6 +7,8 @@ Branch `nanogram` of klaipher/mtproto-engine, shared by Nanogram for iOS and Nan
 
 ## Unreleased
 
+- 2026-12-31 (ca0d899a5) Apple transfer threads and DNS resolution use utility QoS. The main reactor retains its inherited priority.
+
 - 2026-12-30: unsafe code is linted in every target, tests included: one operation per block, each with a SAFETY note
   (aabddfc). The `noescape` marks of the C header take effect for Swift (ac14103). No code or ABI change.
 - 2026-12-30: `unsafe_code` is forbidden in every module that has none. `flate2` 1.2.0 and `crc32fast` 1.5.6

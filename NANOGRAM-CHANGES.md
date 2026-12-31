@@ -9,6 +9,13 @@ Upstream: https://github.com/TelegramMessenger/mtproto-engine. Base: 39ca2bc4 + 
 `git diff 0ba93d87..nanogram --stat`: 2026-12-06 (after the merge of 0ba93d87; the same changes as against 39ca2bc4
 before it).
 
+### Apple network worker scheduling
+- What: Apple transfer threads and DNS resolution use utility QoS. The main reactor retains its inherited priority.
+- Why: Keep DNS and bulk transfers from competing with interactive work. Failed QoS requests return to the owning reactor for logging.
+- Where: `crates/mtproto-engine/src/{lib,worker}.rs` (`ca0d899a5`).
+- Upstream: yes, the change is local to Apple platforms.
+- Sync: Keep the index-zero exception, the Apple platform guard and the worker wake coalescing. Run transfer_qos_applies_to_the_current_thread and the wake-up tests.
+
 ### The C header states buffer lengths and lifetimes (2026-12-29)
 
 Annotations for Clang and the Swift importer (`counted_by`, `noescape`), empty for other compilers; no code or ABI change. A host in Swift gets
