@@ -43,6 +43,22 @@ pub use types::{
 use uploads::Uploads;
 use worker::{Command, WAKER_TOKEN, Worker};
 
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+fn set_utility_qos() -> io::Result<()> {
+    // SAFETY: utility and relative priority zero are valid, and the call affects only this thread.
+    let status = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_utility_qos() -> io::Result<()> {
+    Ok(())
+}
+
 struct WorkerHandle {
     sender: Mutex<Sender<Command>>,
     waker: Arc<Waker>,
@@ -128,7 +144,7 @@ impl Engine {
             let thread = std::thread::Builder::new()
                 .name(if index == 0 { "mtproto-main".into() } else { format!("mtproto-worker-{index}") })
                 .stack_size(512 * 1024)
-                .spawn(move || worker.run())?;
+                .spawn(move || worker.run(index != 0))?;
             inner.workers.push(WorkerHandle {
                 sender: Mutex::new(sender),
                 waker,
@@ -454,4 +470,24 @@ mod tests {
         });
         assert_eq!(wakes, 3);
     }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+#[allow(unsafe_code)]
+fn transfer_qos_applies_to_the_current_thread() {
+    std::thread::spawn(|| {
+        set_utility_qos().unwrap();
+        let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut priority = 0;
+        // SAFETY: pthread_self has no preconditions.
+        let thread = unsafe { libc::pthread_self() };
+        // SAFETY: both outputs are writable and thread is the calling thread.
+        let status = unsafe { libc::pthread_get_qos_class_np(thread, &mut class, &mut priority) };
+        assert_eq!(status, 0);
+        assert!(matches!(class, libc::qos_class_t::QOS_CLASS_UTILITY));
+        assert_eq!(priority, 0);
+    })
+    .join()
+    .unwrap();
 }

@@ -84,11 +84,12 @@ pub enum Command {
     SetNetworkAvailable { available: bool, report: u64 },
     ResetConnections,
     PathChanged,
-    Resolved { host: String, port: u16, addresses: Vec<std::net::SocketAddr> },
+    Resolved { host: String, port: u16, addresses: Vec<std::net::SocketAddr>, qos_error: Option<std::io::Error> },
     Shutdown,
 }
 
 struct ThreadResolver {
+    wake_pending: Arc<AtomicBool>,
     sender: Sender<Command>,
     waker: Arc<Waker>,
     in_flight: HashMap<(String, u16), (Vec<SessionHandle>, f64)>,
@@ -109,12 +110,15 @@ impl Resolve for ThreadResolver {
         }
         let sender = self.sender.clone();
         let waker = self.waker.clone();
+        let wake_pending = self.wake_pending.clone();
         let host = host.to_string();
         let lookup_host = host.clone();
         let spawned = std::thread::Builder::new().name("mtproto-resolver".into()).spawn(move || {
+            let qos_error = crate::set_utility_qos().err();
             let addresses = resolve_blocking(&lookup_host, port);
-            let _ = sender.send(Command::Resolved { host: lookup_host, port, addresses });
-            let _ = waker.wake();
+            if sender.send(Command::Resolved { host: lookup_host, port, addresses, qos_error }).is_ok() {
+                crate::wake_unless_pending(&wake_pending, || waker.wake());
+            }
         });
         if spawned.is_err() {
             return Resolution::Resolved(Vec::new());
@@ -162,8 +166,8 @@ impl Worker {
         Self {
             poll,
             receiver,
-            wake_pending,
-            resolver: ThreadResolver { sender, waker, in_flight: HashMap::new() },
+            wake_pending: wake_pending.clone(),
+            resolver: ThreadResolver { sender, waker, wake_pending, in_flight: HashMap::new() },
             sessions: HashMap::new(),
             tokens: HashMap::new(),
             next_token: TOKENS_PER_SESSION,
@@ -221,7 +225,15 @@ impl Worker {
         self
     }
 
-    pub fn run(mut self) {
+    fn report_qos_error(&self, error: std::io::Error) {
+        self.callbacks
+            .on_log(crate::types::LogLevel::Warning, &format!("[MTProtoEngine] setting utility QoS: {error}"));
+    }
+
+    pub fn run(mut self, is_transfer: bool) {
+        if is_transfer && let Err(error) = crate::set_utility_qos() {
+            self.report_qos_error(error);
+        }
         let mut events = Events::with_capacity(512);
         #[cfg(feature = "bench-stats")]
         if let Some(counters) = &self.counters {
@@ -566,7 +578,10 @@ impl Worker {
                         }
                     }
                 }
-                Command::Resolved { host, port, addresses } => {
+                Command::Resolved { host, port, addresses, qos_error } => {
+                    if let Some(error) = qos_error {
+                        self.report_qos_error(error);
+                    }
                     let waiting = self
                         .resolver
                         .in_flight
